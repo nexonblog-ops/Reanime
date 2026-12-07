@@ -66,7 +66,8 @@ data class SubtitleCue(
 
 private data class GeminiCallResult(
     val text: String?,
-    val lastErrorSummary: String
+    val lastErrorSummary: String,
+    val isQuotaExceeded: Boolean = false
 )
 
 private data class AnissiaAnimeItem(
@@ -235,11 +236,12 @@ class MainActivity : AppCompatActivity() {
         "solo leveling" to "나 혼자만 레벨업"
     )
 
+    // RPD 한도 여유가 큰 Lite 모델을 우선 사용하고, 한도 소진 시 다음 모델로 전환
     private val geminiModelCandidates = listOf(
-        "gemini-2.5-flash",
+        "gemini-3.1-flash-lite",
         "gemini-2.5-flash-lite",
-        "gemini-3.0-flash",
-        "gemini-3.1-flash"
+        "gemini-2.5-flash",
+        "gemini-3.0-flash"
     )
 
     private val adKeywords = listOf(
@@ -641,7 +643,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         val manualLabel = TextView(this).apply {
-            text = "애니시아 직접 검색 (한글/영문 제목 + 회차)"
+            text = "애니시아 직접 검색 (사전/무료변환 우선, 미검색 시 AI보완)"
             setTextColor(Color.parseColor("#93C5FD"))
             textSize = 10f
         }
@@ -1055,13 +1057,15 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
 
+                // 웹 검색창 한글->영문 변환은 Gemini RPD를 소모하지 않도록 무료 번역만 사용
                 isSearchConverting = true
                 lastConvertedKoreanInput = trimmed
                 ioScope.launch {
                     try {
-                        val converted = translateKoreanToEnglishFreeOrGemini(trimmed)
+                        val freeOut = freeTranslateText(trimmed, fromLang = "ko", toLang = "en")
                             ?.replace(Regex("""(?i)\b(anime|series|show)\b"""), "")
                             ?.trim()
+                        val converted = if (isReasonableShortTranslation(freeOut)) freeOut else null
                         withContext(Dispatchers.Main) {
                             if (!converted.isNullOrBlank()) {
                                 applyEnglishSearchToWeb(converted)
@@ -1074,21 +1078,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-    }
-
-    private suspend fun translateKoreanToEnglishFreeOrGemini(koreanText: String): String? {
-        val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
-        if (apiKey.isNotBlank()) {
-            val res = callGeminiWithFallback(
-                apiKey,
-                geminiModelCandidates,
-                "다음 한국어 검색어를 'anime' 같은 단어 없이 핵심 영문 검색어 1~2단어로만 출력하세요(설명/따옴표 금지): $koreanText"
-            )
-            val gemOut = res.text?.lines()?.firstOrNull()?.trim()
-            if (isReasonableShortTranslation(gemOut)) return gemOut
-        }
-        val freeOut = freeTranslateText(koreanText, fromLang = "ko", toLang = "en")
-        return if (isReasonableShortTranslation(freeOut)) freeOut else null
     }
 
     private fun isReasonableShortTranslation(candidate: String?): Boolean {
@@ -1684,6 +1673,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 3단계 제목 변환으로 Gemini API 한도를 절약하면서 오역 누락을 보완합니다:
+     * 1단계: 내장 사전/키워드 매핑 (API 0회)
+     * 2단계: 무료 번역 (API 0회) -> 실제 애니시아 검색까지 시도
+     * 3단계: 1·2단계로 애니시아 검색 결과가 없을 때만 Gemini로 제목 보완 (1회)
+     */
     private fun fetchSubtitleFromAnissia(
         manualQuery: String?,
         targetEpisode: Int,
@@ -1711,8 +1706,11 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                val korKeyword = if (containsKorean(sourceTitle)) sourceTitle
-                else convertEnglishTitleToKoreanFast(apiKey, sourceTitle)
+                var korKeyword = if (containsKorean(sourceTitle)) {
+                    sourceTitle
+                } else {
+                    convertEnglishTitleToKoreanFreeFirst(sourceTitle)
+                }
 
                 withContext(Dispatchers.Main) {
                     anissiaQueryInput.setText(korKeyword)
@@ -1720,7 +1718,21 @@ class MainActivity : AppCompatActivity() {
                     statusTextView.text = "애니시아 검색($korKeyword / ${targetEpisode}화)..."
                 }
 
-                val candidates = searchAnissiaCandidates(korKeyword)
+                var candidates = searchAnissiaCandidates(korKeyword)
+
+                // 1·2단계(사전/무료번역)에서 결과가 0건이고 영문 원제였다면 3단계(Gemini 1회 보완) 시도
+                if (candidates.isEmpty() && !containsKorean(sourceTitle) && apiKey.isNotBlank()) {
+                    val geminiTitle = refineEnglishTitleWithGeminiOnce(apiKey, sourceTitle)
+                    if (!geminiTitle.isNullOrBlank() && geminiTitle != korKeyword) {
+                        korKeyword = geminiTitle
+                        withContext(Dispatchers.Main) {
+                            anissiaQueryInput.setText(korKeyword)
+                            statusTextView.text = "애니시아 AI제목 보완 검색($korKeyword)..."
+                        }
+                        candidates = searchAnissiaCandidates(korKeyword)
+                    }
+                }
+
                 if (candidates.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         isBusyWork = false
@@ -1957,22 +1969,15 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun convertEnglishTitleToKoreanFast(apiKey: String, engTitle: String): String {
+    /**
+     * 1단계(내장 사전) + 2단계(무료 번역)까지만 사용해 Gemini RPD를 아끼는 제목 변환
+     */
+    private fun convertEnglishTitleToKoreanFreeFirst(engTitle: String): String {
         val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
         val lower = cleanedEng.lowercase()
 
         enToKoTitles.entries.firstOrNull { lower.contains(it.key) }?.let { return it.value }
         koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let { return it.key }
-
-        if (apiKey.isNotBlank()) {
-            val res = callGeminiWithFallback(
-                apiKey,
-                geminiModelCandidates,
-                "다음 애니메이션 영문 제목의 핵심 한국어 제목 1~3단어만 출력하세요(설명/따옴표 금지): $cleanedEng"
-            )
-            val gemTitle = res.text?.lines()?.firstOrNull()?.replace(Regex("""["'()\[\]]"""), "")?.trim()
-            if (isReasonableShortTranslation(gemTitle)) return gemTitle!!
-        }
 
         val freeKo = freeTranslateText(cleanedEng, fromLang = "en", toLang = "ko")
             ?.replace(Regex("""["'()\[\]]"""), "")
@@ -1983,8 +1988,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 3단계: 1·2단계 검색 결과가 없을 때만 1회 호출해 한국어 정식 제목을 보완
+     */
+    private fun refineEnglishTitleWithGeminiOnce(apiKey: String, engTitle: String): String? {
+        val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
+        val res = callGeminiWithFallback(
+            apiKey,
+            geminiModelCandidates,
+            "다음 애니메이션 영문 제목의 한국어 정식 제목(또는 핵심 검색어 1~3단어)만 출력하세요(설명/따옴표 금지): $cleanedEng"
+        )
+        val gemTitle = res.text?.lines()?.firstOrNull()?.replace(Regex("""["'()\[\]]"""), "")?.trim()
+        return if (isReasonableShortTranslation(gemTitle)) gemTitle else null
+    }
+
+    /**
      * 동영상 자체에 들어있는 영어(1순위), 일어/중국어(2순위) 자막 트랙을 추출해
-     * 원본 타임코드(startMs~endMs)를 그대로 유지한 채 Gemini로 한국어 번역합니다.
+     * 원본 타임코드(startMs~endMs)를 그대로 유지한 채 한국어로 번역합니다.
      */
     private fun startVideoTrackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
@@ -2004,7 +2023,6 @@ class MainActivity : AppCompatActivity() {
                     statusTextView.text = "동영상 영어/일어/중국어 자막 트랙 탐색 중..."
                 }
 
-                // 1순위: English -> Japanese -> Chinese 순으로 가로챈 트랙 URL 정렬
                 val sortedTracks = capturedTracks.values
                     .filter { isAllowedTargetTrackLang(it.langHint) }
                     .sortedWith(
@@ -2039,7 +2057,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 2순위: 브라우저 <video>.textTracks 내 활성/비활성 cues 직접 추출 (영어 우선)
                 if (extractedCues.isEmpty()) {
                     val domTrackRaw = extractCuesFromVideoTextTracks()
                     if (domTrackRaw.isNotBlank()) {
@@ -2050,7 +2067,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 3순위: 이미 화면에 불러온 자막 큐가 있다면 그것을 번역 대상으로 활용
                 if (extractedCues.isEmpty() && cues.isNotEmpty()) {
                     extractedCues = cues.toList()
                 }
@@ -2197,8 +2213,10 @@ class MainActivity : AppCompatActivity() {
         sourceLangLabel: String
     ) {
         val translatedAll = mutableListOf<SubtitleCue>()
-        val chunkSize = 35
+        // RPD 요청 횟수를 최소화하기 위해 80줄 단위 대용량 청크 사용
+        val chunkSize = 80
         val total = sourceCues.size
+        var quotaExhaustedInSession = false
 
         var i = 0
         while (i < total) {
@@ -2206,15 +2224,22 @@ class MainActivity : AppCompatActivity() {
             val linesPayload = chunk.mapIndexed { idx, cue -> "${idx + 1}|${cue.text.replace("\n", " ")}" }
                 .joinToString("\n")
 
-            val prompt = """
-                다음 애니메이션 자막($sourceLangLabel)을 자연스러운 한국어로 번역해 주세요.
-                - 일본어 인명은 반드시 '성 + 이름' 순서로 표기하세요.
-                - 입력된 번호(1|...)와 줄 수를 그대로 유지하고 한국어 대사만 출력하세요.
-                $linesPayload
-            """.trimIndent()
+            var translatedText: String? = null
+            if (!quotaExhaustedInSession) {
+                val prompt = """
+                    다음 애니메이션 자막($sourceLangLabel)을 자연스러운 한국어로 번역해 주세요.
+                    - 일본어 인명은 반드시 '성 + 이름' 순서로 표기하세요.
+                    - 입력된 번호(1|...)와 줄 수를 그대로 유지하고 한국어 대사만 출력하세요.
+                    $linesPayload
+                """.trimIndent()
 
-            val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
-            val translatedText = callRes.text
+                val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
+                translatedText = callRes.text
+                if (callRes.isQuotaExceeded) {
+                    quotaExhaustedInSession = true
+                }
+            }
+
             if (translatedText != null) {
                 val outLines = translatedText.lines().filter { it.isNotBlank() }
                 chunk.forEachIndexed { idx, original ->
@@ -2224,7 +2249,6 @@ class MainActivity : AppCompatActivity() {
                             ?.trim()
                             .orEmpty()
                     )
-                    // 원본 startMs, endMs 타임코드 100% 보존
                     translatedAll.add(
                         original.copy(text = if (candidate.isNotEmpty()) candidate else original.text)
                     )
@@ -2241,24 +2265,31 @@ class MainActivity : AppCompatActivity() {
             val pct = (20 + ((i.toFloat() / total) * 80f)).toInt().coerceIn(20, 100)
             withContext(Dispatchers.Main) {
                 setTranslationProgress(pct)
-                statusTextView.text = "AI번역($sourceLangLabel→한) $pct% (${translatedAll.size}/$total)"
+                val modeTag = if (quotaExhaustedInSession) "무료폴백" else "AI번역"
+                statusTextView.text = "$modeTag($sourceLangLabel→한) $pct% (${translatedAll.size}/$total)"
             }
         }
 
         withContext(Dispatchers.Main) {
             setTranslationProgress(100)
+            val finalPrefix = if (quotaExhaustedInSession) "번역(한도초과→무료폴백)" else "AI번역($sourceLangLabel→한)"
             activateKoreanSubtitleOverlay(
                 loadedCues = translatedAll,
-                labelPrefix = "AI번역($sourceLangLabel→한)",
+                labelPrefix = finalPrefix,
                 hideEmbeddedAfterApply = true
             )
-            toast("AI번역 완료 (${cues.size}줄)")
+            toast(
+                if (quotaExhaustedInSession) "Gemini 한도 도달로 무료 번역 폴백 완료 (${cues.size}줄)"
+                else "AI번역 완료 (${cues.size}줄)"
+            )
         }
     }
 
     private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): GeminiCallResult {
         var primaryError = "응답 없음"
+        var allQuotaExceeded = true
         val useHeaderAuth = apiKey.startsWith("AQ.")
+
         for ((index, model) in models.withIndex()) {
             try {
                 val endpoint = if (useHeaderAuth) {
@@ -2275,7 +2306,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 conn.doOutput = true
                 conn.connectTimeout = 8000
-                conn.readTimeout = 18000
+                conn.readTimeout = 20000
 
                 val body = JSONObject().apply {
                     put("contents", JSONArray().apply {
@@ -2299,10 +2330,12 @@ class MainActivity : AppCompatActivity() {
                         ?.optString("text")
                     conn.disconnect()
                     if (!text.isNullOrBlank()) {
-                        return GeminiCallResult(text = text, lastErrorSummary = "OK ($model)")
+                        return GeminiCallResult(text = text, lastErrorSummary = "OK ($model)", isQuotaExceeded = false)
                     }
+                    allQuotaExceeded = false
                     if (index == 0) primaryError = "$model 빈 응답"
                 } else {
+                    if (code != 429) allQuotaExceeded = false
                     val errRaw = try {
                         conn.errorStream?.bufferedReader()?.readText().orEmpty()
                     } catch (_: Exception) {
@@ -2322,13 +2355,18 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: Exception) {
+                allQuotaExceeded = false
                 val exErr = "$model: ${e.message?.take(35)}"
                 if (index == 0 || primaryError == "응답 없음") {
                     primaryError = exErr
                 }
             }
         }
-        return GeminiCallResult(text = null, lastErrorSummary = primaryError)
+        return GeminiCallResult(
+            text = null,
+            lastErrorSummary = primaryError,
+            isQuotaExceeded = allQuotaExceeded
+        )
     }
 
     private fun updateSubtitleAtCurrentTime() {
