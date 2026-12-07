@@ -60,7 +60,8 @@ import kotlin.math.roundToInt
 data class SubtitleCue(
     val startMs: Long,
     val endMs: Long,
-    val text: String
+    val text: String,
+    val originalText: String = ""
 )
 
 private data class GeminiCallResult(
@@ -118,6 +119,7 @@ class MainActivity : AppCompatActivity() {
     private var autoCloseEnabled: Boolean = true
 
     private var cues: List<SubtitleCue> = emptyList()
+    private val originalToKoreanMap = ConcurrentHashMap<String, String>()
     private var currentTitle: String = ""
     private var lastTrackedTitleKey: String = ""
     private var currentEpisodeNum: Int = 1
@@ -125,6 +127,13 @@ class MainActivity : AppCompatActivity() {
     private var isBusyWork: Boolean = false
     private var webTrackFetchCallback: ((String) -> Unit)? = null
     private var hideEmbeddedSubsEnabled: Boolean = false
+
+    // 원자막 실시간 감지 기반 자동 동기화 상태
+    @Volatile
+    private var liveOriginalCueText: String = ""
+
+    @Volatile
+    private var lastLiveCueEventElapsedMs: Long = 0L
 
     private var fallbackWallStartMs: Long = -1L
     private var fallbackCueStartMs: Long = 0L
@@ -158,7 +167,7 @@ class MainActivity : AppCompatActivity() {
     private val tickRunnable = object : Runnable {
         override fun run() {
             updateSubtitleAtCurrentTime()
-            mainHandler.postDelayed(this, 100L)
+            mainHandler.postDelayed(this, 80L)
         }
     }
 
@@ -343,6 +352,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearSubtitlesForNewAnime(newTitle: String) {
         cues = emptyList()
+        originalToKoreanMap.clear()
+        liveOriginalCueText = ""
+        lastLiveCueEventElapsedMs = 0L
         hideEmbeddedSubsEnabled = false
         iframeVideoTimeMs = -1L
         iframeVideoPaused = false
@@ -416,26 +428,27 @@ class MainActivity : AppCompatActivity() {
             .replace(Regex("""[ \t]+"""), " ")
             .trim()
 
+    private fun normalizeCueKey(raw: String): String =
+        sanitizeSubtitleText(raw)
+            .lowercase()
+            .replace(Regex("""[^\p{L}\p{N}]"""), "")
+
+    private fun isUnrelatedOrPromoLine(text: String, currentAnimeTitle: String): Boolean {
+        val lower = text.lowercase()
+        val titleLower = currentAnimeTitle.lowercase()
+        val blockedKeywords = listOf(
+            "전생했더니 슬라임", "슬라임이었던", "슬라임", "slime",
+            "아르간테스", "호텔 인휴먼즈", "hotel inhumans",
+            "제35화", "암살자"
+        )
+        return blockedKeywords.any { kw ->
+            lower.contains(kw) && !titleLower.contains(kw)
+        }
+    }
+
     private fun isValidSubtitleList(loadedCues: List<SubtitleCue>): Boolean {
         if (loadedCues.isEmpty()) return false
         return loadedCues.any { it.endMs > it.startMs && it.text.isNotBlank() }
-    }
-
-    /**
-     * 프리롤/예고편이나 타 작품 안내 자막 줄을 제거합니다.
-     */
-    private fun filterPromoCues(cuesList: List<SubtitleCue>, currentAnimeTitle: String): List<SubtitleCue> {
-        val lowerTitle = currentAnimeTitle.lowercase()
-        val promoPhrases = listOf(
-            "전생했더니 슬라임", "슬라임이었던", "아르스 로방",
-            "아르간테스", "호텔 인휴먼즈", "제35화: 암살자",
-            "다음 화 예고", "프리뷰"
-        )
-        val filtered = cuesList.filterNot { cue ->
-            val t = cue.text.lowercase()
-            promoPhrases.any { p -> t.contains(p) && !lowerTitle.contains(p) }
-        }
-        return if (filtered.isNotEmpty()) filtered else cuesList
     }
 
     private fun activateKoreanSubtitleOverlay(
@@ -445,9 +458,22 @@ class MainActivity : AppCompatActivity() {
     ) {
         val cleaned = loadedCues
             .map { it.copy(text = sanitizeSubtitleText(it.text)) }
+            .map { cue ->
+                if (isUnrelatedOrPromoLine(cue.text, currentTitle)) cue.copy(text = "") else cue
+            }
             .filter { it.text.isNotEmpty() && it.endMs > it.startMs }
             .sortedBy { it.startMs }
         if (cleaned.isEmpty()) return
+
+        originalToKoreanMap.clear()
+        for (cue in cleaned) {
+            if (cue.originalText.isNotBlank()) {
+                val key = normalizeCueKey(cue.originalText)
+                if (key.isNotEmpty()) {
+                    originalToKoreanMap[key] = cue.text
+                }
+            }
+        }
 
         cues = cleaned
         val startCandidate = if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else cleaned.first().startMs
@@ -458,12 +484,13 @@ class MainActivity : AppCompatActivity() {
         }
         applySubtitleMarginForState(isFullscreenMode)
         refreshStatusLabel()
-        statusTextView.text = "$labelPrefix (${cues.size}줄 적용됨) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
-        renderCueForTime(startCandidate)
+        statusTextView.text = "$labelPrefix (${cues.size}줄 자동싱크) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
+        updateSubtitleAtCurrentTime()
     }
 
     /**
-     * 번역된 한국어 자막이 활성화되면 기존 원본 자막(영어·일어·중국어 자막 트랙 및 DOM 캡션)을 숨겨 겹치지 않게 합니다.
+     * 원자막(영어/일어/중국어)을 화면에서 투명하게 숨기되, 텍스트 트랙 데이터와 DOM 변화는 계속 읽어서
+     * 번역된 한국어 자막이 원자막 타이밍에 정확히 맞춰 출력되도록 합니다.
      */
     private fun suppressEmbeddedSubtitlesInWebView() {
         if (!::webView.isInitialized) return
@@ -474,7 +501,10 @@ class MainActivity : AppCompatActivity() {
                     doc.querySelectorAll('video').forEach(v => {
                         if (v.textTracks) {
                             for (let i = 0; i < v.textTracks.length; i++) {
-                                v.textTracks[i].mode = 'hidden';
+                                const tr = v.textTracks[i];
+                                if (tr.mode === 'showing') {
+                                    tr.mode = 'hidden';
+                                }
                             }
                         }
                     });
@@ -487,16 +517,17 @@ class MainActivity : AppCompatActivity() {
                                 color: transparent !important;
                                 background: transparent !important;
                                 text-shadow: none !important;
-                                display: none !important;
                                 visibility: hidden !important;
                             }
                             .jw-captions, .jw-text-track-cue,
                             .vjs-text-track-display, .vjs-text-track-cue,
                             .plyr__captions, .plyr__caption,
-                            .art-subtitle, .art-video-player .art-subtitle,
-                            [class*="subtitle"], [class*="caption"], [class*="subtitles"] {
+                            .art-subtitle, .art-video-player .art-subtitle {
                                 opacity: 0 !important;
-                                visibility: hidden !important;
+                                color: transparent !important;
+                                background: transparent !important;
+                                text-shadow: none !important;
+                                pointer-events: none !important;
                             }
                         `;
                         (doc.head || doc.documentElement)?.appendChild(st);
@@ -537,10 +568,9 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 검은 배경 박스/테두리 제거: background = null, 외곽 그림자만 선명하게 적용
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setShadowLayer(10f, 0f, 0f, Color.BLACK)
+            setShadowLayer(12f, 0f, 0f, Color.BLACK)
             background = null
             setPadding(dp(8), dp(2), dp(8), dp(2))
             gravity = Gravity.CENTER
@@ -662,6 +692,8 @@ class MainActivity : AppCompatActivity() {
             translateJob?.cancel()
             isBusyWork = false
             cues = emptyList()
+            originalToKoreanMap.clear()
+            liveOriginalCueText = ""
             hideEmbeddedSubsEnabled = false
             fallbackWallStartMs = -1L
             subtitleTextView.text = ""
@@ -736,7 +768,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        page2Layout.addView(resettableLabel("싱크 조절 (눌러서 초기화)") {
+        page2Layout.addView(resettableLabel("미세 싱크 보정 (눌러서 0.0s 초기화)") {
             syncOffsetSec = 0.0
             saveSettings()
             refreshStatusLabel()
@@ -1049,10 +1081,20 @@ class MainActivity : AppCompatActivity() {
                 val prev = iframeVideoTimeMs
                 iframeVideoTimeMs = ms
                 lastVideoTimeUpdateElapsedMs = SystemClock.elapsedRealtime()
-                if (prev < 0L || abs(ms - prev) > 1000L) {
+                if (prev < 0L || abs(ms - prev) > 800L) {
                     resetFallbackClock(ms)
                 }
             }
+        }
+
+        /**
+         * 플레이어가 화면에 원자막 한 줄을 띄우거나 바꿀 때 실시간으로 호출됩니다.
+         * 원자막은 CSS로 투명 처리하고, 여기서 받은 원자막 원문과 일치하는 한국어 자막을 즉시 띄웁니다.
+         */
+        @JavascriptInterface
+        fun onLiveOriginalSubtitle(rawText: String) {
+            liveOriginalCueText = sanitizeSubtitleText(rawText)
+            lastLiveCueEventElapsedMs = SystemClock.elapsedRealtime()
         }
 
         @JavascriptInterface
@@ -1197,6 +1239,8 @@ class MainActivity : AppCompatActivity() {
                 iframeVideoTimeMs = -1L
                 iframeVideoPaused = false
                 lastVideoTimeUpdateElapsedMs = 0L
+                liveOriginalCueText = ""
+                lastLiveCueEventElapsedMs = 0L
                 lastConvertedKoreanInput = ""
                 lastAppliedEnglishQuery = ""
                 guessTitleFromUrl(url)?.let { guessed ->
@@ -1384,6 +1428,32 @@ class MainActivity : AppCompatActivity() {
                         || videos[0];
                 }
 
+                function readCurrentCaptionText(doc, activeVideo) {
+                    let cueText = '';
+                    if (activeVideo && activeVideo.textTracks) {
+                        for (let i = 0; i < activeVideo.textTracks.length; i++) {
+                            const tr = activeVideo.textTracks[i];
+                            if (tr.activeCues && tr.activeCues.length > 0) {
+                                const lines = [];
+                                for (let j = 0; j < tr.activeCues.length; j++) {
+                                    if (tr.activeCues[j].text) lines.push(tr.activeCues[j].text.trim());
+                                }
+                                if (lines.length > 0) {
+                                    cueText = lines.join(' ');
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!cueText && doc) {
+                        const domCap = doc.querySelector('.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle');
+                        if (domCap && domCap.innerText) {
+                            cueText = domCap.innerText.trim();
+                        }
+                    }
+                    return cueText;
+                }
+
                 function scanDoc(doc) {
                     if (!doc) return;
                     bindSearchHooks(doc);
@@ -1393,6 +1463,8 @@ class MainActivity : AppCompatActivity() {
                             Math.round((activeVideo.currentTime || 0) * 1000),
                             !!activeVideo.paused
                         );
+                        const liveCap = readCurrentCaptionText(doc, activeVideo);
+                        window.ReAnimeBridge.onLiveOriginalSubtitle(liveCap || '');
                     }
                     doc.querySelectorAll('track').forEach(t => {
                         if (t.src && window.ReAnimeBridge) {
@@ -1408,7 +1480,7 @@ class MainActivity : AppCompatActivity() {
                 window.__reanimeScanDoc = () => scanDoc(document);
                 if (!window.__reanimeHooked) {
                     window.__reanimeHooked = true;
-                    setInterval(() => scanDoc(document), 200);
+                    setInterval(() => scanDoc(document), 150);
                 }
                 scanDoc(document);
             })();
@@ -2057,7 +2129,7 @@ class MainActivity : AppCompatActivity() {
 
                 val domTrackRaw = extractCuesFromVideoTextTracks()
                 if (domTrackRaw.isNotBlank()) {
-                    val parsed = filterPromoCues(parseSrtOrVtt(domTrackRaw), currentTitle)
+                    val parsed = parseSrtOrVtt(domTrackRaw)
                     if (isValidSubtitleList(parsed)) {
                         extractedCues = parsed
                     }
@@ -2078,12 +2150,11 @@ class MainActivity : AppCompatActivity() {
                             rawSubText = fetchTrackViaHttp(track.url, track.referer)
                         }
                         if (rawSubText.isNotBlank()) {
-                            val rawParsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
+                            val parsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
                                 parseAss(rawSubText)
                             } else {
                                 parseSrtOrVtt(rawSubText)
                             }
-                            val parsed = filterPromoCues(rawParsed, currentTitle)
                             if (isValidSubtitleList(parsed)) {
                                 extractedCues = parsed
                                 detectedLangLabel = when (track.langHint) {
@@ -2278,15 +2349,35 @@ class MainActivity : AppCompatActivity() {
                             ?.trim()
                             .orEmpty()
                     )
+                    val finalText = if (candidate.isNotEmpty() && !isUnrelatedOrPromoLine(candidate, currentTitle)) {
+                        candidate
+                    } else if (!isUnrelatedOrPromoLine(original.text, currentTitle)) {
+                        original.text
+                    } else {
+                        ""
+                    }
                     translatedAll.add(
-                        original.copy(text = if (candidate.isNotEmpty()) candidate else original.text)
+                        original.copy(
+                            text = finalText,
+                            originalText = original.text
+                        )
                     )
                 }
             } else {
                 for (orig in chunk) {
+                    if (isUnrelatedOrPromoLine(orig.text, currentTitle)) {
+                        translatedAll.add(orig.copy(text = "", originalText = orig.text))
+                        continue
+                    }
                     val freeKo = freeTranslateText(orig.text, fromLang = "en", toLang = "ko")
                         ?: freeTranslateText(orig.text, fromLang = "ja", toLang = "ko")
-                    translatedAll.add(orig.copy(text = freeKo ?: orig.text))
+                    val resolved = freeKo ?: orig.text
+                    translatedAll.add(
+                        orig.copy(
+                            text = if (isUnrelatedOrPromoLine(resolved, currentTitle)) "" else resolved,
+                            originalText = orig.text
+                        )
+                    )
                 }
             }
 
@@ -2398,6 +2489,17 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun lookupTranslatedLineForLiveOriginal(rawOrig: String): String? {
+        val key = normalizeCueKey(rawOrig)
+        if (key.isEmpty()) return null
+        originalToKoreanMap[key]?.let { return it }
+        // 부분 일치(줄바꿈/구두점 차이 보완)
+        return cues.firstOrNull { cue ->
+            val ck = normalizeCueKey(cue.originalText)
+            ck.isNotEmpty() && (ck.contains(key) || key.contains(ck))
+        }?.text
+    }
+
     private fun updateSubtitleAtCurrentTime() {
         if (!::subtitleTextView.isInitialized) return
         if (hideEmbeddedSubsEnabled) {
@@ -2413,6 +2515,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         val nowElapsed = SystemClock.elapsedRealtime()
+
+        // 1순위: 플레이어에서 실시간으로 감지된 원자막 텍스트와 1:1 자동 동기화
+        val hasRecentLiveEvent = (nowElapsed - lastLiveCueEventElapsedMs) <= 1000L
+        if (hasRecentLiveEvent && originalToKoreanMap.isNotEmpty()) {
+            val liveOrig = liveOriginalCueText
+            if (liveOrig.isBlank()) {
+                subtitleTextView.text = ""
+                subtitleTextView.visibility = View.GONE
+                return
+            }
+            val matchedKo = lookupTranslatedLineForLiveOriginal(liveOrig)
+            if (!matchedKo.isNullOrBlank()) {
+                subtitleTextView.text = matchedKo
+                subtitleTextView.visibility = View.VISIBLE
+                subtitleTextView.bringToFront()
+                return
+            }
+        }
+
+        // 2순위: 비디오 재생 시간(currentTime) 기반 동기화
         val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2500L
         if (hasFreshVideoTime) {
             renderCueForTime(iframeVideoTimeMs)
@@ -2441,8 +2563,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderCueForTime(videoMs: Long) {
         val adjustedMs = (videoMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(0L)
-        val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs }
-            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 1200L }
+        val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs && it.text.isNotBlank() }
+            ?: cues.filter { it.text.isNotBlank() }
+                .minByOrNull { abs(it.startMs - adjustedMs) }
+                ?.takeIf { abs(it.startMs - adjustedMs) <= 1200L }
 
         if (active != null && active.text.isNotBlank()) {
             subtitleTextView.text = active.text
