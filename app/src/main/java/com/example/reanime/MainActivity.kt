@@ -130,6 +130,8 @@ class MainActivity : AppCompatActivity() {
         "호텔" to "Hotel",
         "인휴먼즈" to "Inhumans",
         "호텔 인휴먼즈" to "Hotel Inhumans",
+        "옆집 천사" to "The Angel Next Door Spoils Me Rotten",
+        "천사님" to "The Angel Next Door Spoils Me Rotten",
         "진격" to "Attack on Titan",
         "거인" to "Titan",
         "나루토" to "Naruto",
@@ -169,6 +171,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val enToKoTitles = mapOf(
+        "the angel next door spoils me rotten" to "옆집 천사",
         "hotel inhumans" to "호텔 인휴먼즈",
         "that time i got reincarnated as a slime" to "전생했더니 슬라임이었던 건에 대하여",
         "attack on titan" to "진격의 거인",
@@ -183,10 +186,15 @@ class MainActivity : AppCompatActivity() {
         "solo leveling" to "나 혼자만 레벨업"
     )
 
+    // 3.0 -> 3.1 -> 4 -> 2.5 순차 폴백(한도 초과/미지원 시 자동 다음 모델 전환)
     private val geminiModelCandidates = listOf(
+        "gemini-3.0-flash",
+        "gemini-3.1-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-4-hydrogen",
         "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.0-flash"
+        "gemini-2.5-flash-lite"
     )
 
     private val adKeywords = listOf(
@@ -733,12 +741,18 @@ class MainActivity : AppCompatActivity() {
             val res = callGeminiWithFallback(
                 apiKey,
                 geminiModelCandidates,
-                "다음 한국어 검색어를 풀네임으로 과장하지 말고 간결한 영문 검색어 1~2단어로만 출력하세요(설명/따옴표 금지): $koreanText"
+                "다음 한국어 애니메이션 검색어를 간결한 영문 검색어 1~3단어로만 출력하세요(설명/따옴표 금지): $koreanText"
             )
             val gemOut = res.text?.lines()?.firstOrNull()?.trim()
             if (!gemOut.isNullOrBlank()) return gemOut
         }
-        return freeTranslateText(koreanText, fromLang = "ko", toLang = "en")
+        val freeOut = freeTranslateText(koreanText, fromLang = "ko", toLang = "en")
+        return if (isReasonableShortTranslation(freeOut)) freeOut else null
+    }
+
+    private fun isReasonableShortTranslation(candidate: String?): Boolean {
+        if (candidate.isNullOrBlank()) return false
+        return candidate.length <= 60 && candidate.split(Regex("""\s+""")).size <= 8
     }
 
     private fun freeTranslateText(text: String, fromLang: String, toLang: String): String? {
@@ -757,65 +771,6 @@ class MainActivity : AppCompatActivity() {
                 ?.optString("translatedText")
                 ?.trim()
             if (translated.isNullOrBlank() || translated.equals(text, ignoreCase = true)) null else translated
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun lookupAniListKoreanTitle(englishTitle: String): String? {
-        return try {
-            val cleanQuery = englishTitle
-                .replace(Regex("""(?i)\b(season\s*\d+|episode\s*\d+|watch|free|anime|sub|dub)\b"""), "")
-                .trim()
-            if (cleanQuery.isBlank()) return null
-
-            val url = URL("https://graphql.anilist.co")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            conn.setRequestProperty("Accept", "application/json")
-            conn.doOutput = true
-            conn.connectTimeout = 6000
-            conn.readTimeout = 7000
-
-            val payload = JSONObject().apply {
-                put("query", """
-                    query (${'$'}search: String) {
-                      Media(search: ${'$'}search, type: ANIME) {
-                        title {
-                          romaji
-                          english
-                          native
-                        }
-                      }
-                    }
-                """.trimIndent())
-                put("variables", JSONObject().apply {
-                    put("search", cleanQuery)
-                })
-            }
-            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            val raw = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
-            conn.disconnect()
-            if (raw.isBlank()) return null
-
-            val titleObj = JSONObject(raw)
-                .optJSONObject("data")
-                ?.optJSONObject("Media")
-                ?.optJSONObject("title") ?: return null
-
-            val nativeJp = titleObj.optString("native").trim()
-            val eng = titleObj.optString("english").trim()
-            val romaji = titleObj.optString("romaji").trim()
-
-            // 무료 번역기로 일본어/영문 제목을 한국어로 변환
-            val candidateSource = when {
-                nativeJp.isNotEmpty() -> nativeJp
-                eng.isNotEmpty() -> eng
-                else -> romaji
-            }
-            val fromLang = if (nativeJp.isNotEmpty()) "ja" else "en"
-            freeTranslateText(candidateSource, fromLang = fromLang, toLang = "ko")
         } catch (_: Exception) {
             null
         }
@@ -1021,7 +976,6 @@ class MainActivity : AppCompatActivity() {
         view?.evaluateJavascript(js, null)
     }
 
-    // 브레드크럼/H1/H2 기반으로 실제 애니메이션 제목을 추출해 'Stream' 같은 오인식 방지
     private fun extractAnimeMetaFromPage(view: WebView?) {
         val js = """
             (function() {
@@ -1188,12 +1142,95 @@ class MainActivity : AppCompatActivity() {
     private fun toMs(h: Long, m: Long, s: Long, ms: Long): Long =
         ((h * 3600) + (m * 60) + s) * 1000 + ms
 
-    private fun fetchSubtitleFromAnissia() {
-        val rawEngTitle = currentTitle
-            .replace(Regex("""(?i)\b(watch|free|anime|online|sub|dub|episode\s*\d+|season\s*\d+|re:anime)\b"""), "")
-            .replace("|", " ")
-            .replace("-", " ")
+    private fun cleanEnglishAnimeTitle(rawTitle: String): String {
+        return rawTitle
+            .replace(
+                Regex("""(?i)\b(watch|free|anime|online|sub|dub|stream|streaming|episode\s*\d+|ep\s*\d+|season\s*\d+|part\s*\d+|uncensored|re:anime)\b"""),
+                " "
+            )
+            .replace(Regex("""[|•·/\\]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
             .trim()
+    }
+
+    private fun hasAnissiaAnimeMatch(koreanQuery: String): String? {
+        if (koreanQuery.isBlank()) return null
+        return try {
+            val encoded = URLEncoder.encode(koreanQuery, "UTF-8")
+            val url = URL("https://api.anissia.net/anime/list/0?q=$encoded")
+            val conn = url.openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            conn.connectTimeout = 6000
+            conn.readTimeout = 7000
+            val body = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
+            conn.disconnect()
+            if (body.isBlank()) return null
+
+            val contentArr = JSONObject(body).optJSONObject("data")?.optJSONArray("content")
+            if (contentArr != null && contentArr.length() > 0) {
+                contentArr.getJSONObject(0).optString("subject").trim().takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun fetchAniListTitleCandidates(englishTitle: String): List<String> {
+        val cleanQuery = cleanEnglishAnimeTitle(englishTitle)
+        if (cleanQuery.isBlank()) return emptyList()
+        return try {
+            val url = URL("https://graphql.anilist.co")
+            val conn = url.openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            conn.setRequestProperty("Accept", "application/json")
+            conn.doOutput = true
+            conn.connectTimeout = 6000
+            conn.readTimeout = 7000
+
+            val payload = JSONObject().apply {
+                put(
+                    "query",
+                    """
+                    query (${'$'}search: String) {
+                      Media(search: ${'$'}search, type: ANIME) {
+                        title {
+                          romaji
+                          english
+                          native
+                        }
+                      }
+                    }
+                    """.trimIndent()
+                )
+                put("variables", JSONObject().apply {
+                    put("search", cleanQuery)
+                })
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val raw = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
+            conn.disconnect()
+            if (raw.isBlank()) return emptyList()
+
+            val titleObj = JSONObject(raw)
+                .optJSONObject("data")
+                ?.optJSONObject("Media")
+                ?.optJSONObject("title") ?: return emptyList()
+
+            listOf(
+                titleObj.optString("native").trim(),
+                titleObj.optString("english").trim(),
+                titleObj.optString("romaji").trim()
+            ).filter { it.isNotEmpty() }.distinct()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun fetchSubtitleFromAnissia() {
+        val rawEngTitle = cleanEnglishAnimeTitle(currentTitle)
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -1228,8 +1265,9 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                val animeNo = contentArr.getJSONObject(0).optInt("animeNo", -1)
-                val matchedSubject = contentArr.getJSONObject(0).optString("subject", korKeyword)
+                val firstItem = contentArr.getJSONObject(0)
+                val animeNo = firstItem.optInt("animeNo", -1)
+                val matchedSubject = firstItem.optString("subject", korKeyword)
 
                 val capUrl = URL("https://api.anissia.net/anime/caption/animeNo/$animeNo")
                 val capConn = capUrl.openConnection() as HttpURLConnection
@@ -1293,24 +1331,53 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun convertEnglishTitleToKorean(apiKey: String, engTitle: String): String {
-        val lower = engTitle.lowercase()
+        val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
+        val lower = cleanedEng.lowercase()
+
+        // 1. 사전 직접 매칭
         enToKoTitles.entries.firstOrNull { lower.contains(it.key) }?.let { return it.value }
         koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let { return it.key }
 
+        val candidateKoreanList = linkedSetOf<String>()
+
+        // 2. Gemini 및 AniList / 무료 번역 후보군 수집
         if (apiKey.isNotBlank()) {
             val res = callGeminiWithFallback(
                 apiKey,
                 geminiModelCandidates,
-                "다음 애니메이션 영문 제목을 애니시아 검색용 대표 한국어 제목 한 줄로만 변환하세요(부제/설명 금지): $engTitle"
+                "다음 애니메이션 영문 제목의 정확한 한국어 정식/대표 제목만 한 줄로 출력하세요(오역/설명/따옴표 금지): $cleanedEng"
             )
             val gemTitle = res.text?.lines()?.firstOrNull()?.trim()
-            if (!gemTitle.isNullOrBlank()) return gemTitle
+            if (isReasonableShortTranslation(gemTitle)) candidateKoreanList.add(gemTitle!!)
         }
 
-        lookupAniListKoreanTitle(engTitle)?.let { return it }
-        freeTranslateText(engTitle, fromLang = "en", toLang = "ko")?.let { return it }
+        val aniListTitles = fetchAniListTitleCandidates(cleanedEng)
+        for (cand in aniListTitles) {
+            if (containsKorean(cand)) {
+                candidateKoreanList.add(cand)
+            } else {
+                val fromLang = if (cand.any { it.code in 0x3040..0x30FF || it.code in 0x4E00..0x9FFF }) "ja" else "en"
+                val tr = freeTranslateText(cand, fromLang = fromLang, toLang = "ko")
+                if (isReasonableShortTranslation(tr)) candidateKoreanList.add(tr!!)
+            }
+        }
 
-        return engTitle.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
+        val freeKo = freeTranslateText(cleanedEng, fromLang = "en", toLang = "ko")
+        if (isReasonableShortTranslation(freeKo)) candidateKoreanList.add(freeKo!!)
+
+        // 3. 애니시아 실제 DB 등록 목록에 존재하는지 교차 검증
+        for (candidate in candidateKoreanList) {
+            val normalized = candidate.replace(Regex("""["'()\[\]]"""), "").trim()
+            if (normalized.isBlank()) continue
+            hasAnissiaAnimeMatch(normalized)?.let { return normalized }
+            val shortHead = normalized.split(" ").take(2).joinToString(" ").trim()
+            if (shortHead.length >= 2 && shortHead != normalized) {
+                hasAnissiaAnimeMatch(shortHead)?.let { return shortHead }
+            }
+        }
+
+        return candidateKoreanList.firstOrNull()
+            ?: cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
     private fun startGeminiFallbackTranslation() {
