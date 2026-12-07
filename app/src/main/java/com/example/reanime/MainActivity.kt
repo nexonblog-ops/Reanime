@@ -59,6 +59,11 @@ data class SubtitleCue(
     val text: String
 )
 
+private data class GeminiCallResult(
+    val text: String?,
+    val lastErrorSummary: String
+)
+
 class MainActivity : AppCompatActivity() {
 
     private val baseUrl = "https://reanime.cz/"
@@ -120,11 +125,11 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("reanime_prefs", Context.MODE_PRIVATE)
     }
 
-    // 둘째: 입력한 단어/키워드 기준 직관적 영문 변환 사전(전체 제목 강제 치환 방지)
     private val koToEnKeywords = mapOf(
         "슬라임" to "Slime",
         "호텔" to "Hotel",
         "인휴먼즈" to "Inhumans",
+        "호텔 인휴먼즈" to "Hotel Inhumans",
         "진격" to "Attack on Titan",
         "거인" to "Titan",
         "나루토" to "Naruto",
@@ -161,6 +166,27 @@ class MainActivity : AppCompatActivity() {
         "일곱 개의 대죄" to "Seven Deadly Sins",
         "귀족" to "Aristocrat",
         "여신" to "Goddess"
+    )
+
+    private val enToKoTitles = mapOf(
+        "hotel inhumans" to "호텔 인휴먼즈",
+        "that time i got reincarnated as a slime" to "전생했더니 슬라임이었던 건에 대하여",
+        "attack on titan" to "진격의 거인",
+        "naruto" to "나루토",
+        "one piece" to "원피스",
+        "black clover" to "블랙클로버",
+        "demon slayer" to "귀멸의 칼날",
+        "jujutsu kaisen" to "주술회전",
+        "frieren" to "장송의 프리렌",
+        "chainsaw man" to "체인소 맨",
+        "spy x family" to "스파이 패밀리",
+        "solo leveling" to "나 혼자만 레벨업"
+    )
+
+    private val geminiModelCandidates = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash"
     )
 
     private val adKeywords = listOf(
@@ -465,7 +491,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         apiKeyInput = EditText(this).apply {
-            hint = "Gemini API Key 입력"
+            hint = "Gemini API Key (AIza...)"
             setText(prefs.getString("gemini_api_key", ""))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
@@ -475,7 +501,9 @@ class MainActivity : AppCompatActivity() {
             text = "API 키 저장"
             setOnClickListener {
                 resetAutoCloseTimer()
-                prefs.edit().putString("gemini_api_key", apiKeyInput.text.toString().trim()).apply()
+                val cleanedKey = apiKeyInput.text.toString().trim()
+                apiKeyInput.setText(cleanedKey)
+                prefs.edit().putString("gemini_api_key", cleanedKey).apply()
                 toast("Gemini API 키가 저장되었습니다.")
             }
         }
@@ -489,7 +517,6 @@ class MainActivity : AppCompatActivity() {
         }
         page3Layout.addView(autoCloseLabel)
 
-        // 셋째: 자동닫힘 ON / OFF 스위치 + 3~10초 조절
         val timerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         autoCloseToggleBtn = weightedMiniBtn("") {
             autoCloseEnabled = !autoCloseEnabled
@@ -674,7 +701,6 @@ class MainActivity : AppCompatActivity() {
             cb?.invoke(content)
         }
 
-        // 둘째: 입력한 단어/키워드 위주로 영문 검색어 변환("슬라임" -> "Slime", "호텔" -> "Hotel")
         @JavascriptInterface
         fun onKoreanSearchSubmitted(koreanText: String) {
             val trimmed = koreanText.trim()
@@ -688,25 +714,110 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
 
-                val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
-                if (apiKey.isNotBlank()) {
-                    CoroutineScope(Dispatchers.IO).launch {
-                        val prompt = "다음 한국어 검색어를 풀네임으로 늘리지 말고 핵심 영문 검색 키워드 1~2단어로만 출력하세요(설명/따옴표 금지): $trimmed"
-                        val converted = callGeminiWithFallback(
-                            apiKey,
-                            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"),
-                            prompt
-                        )?.lines()?.firstOrNull()?.trim()
-
-                        withContext(Dispatchers.Main) {
-                            if (!converted.isNullOrBlank()) {
-                                applyEnglishSearchToWeb(converted)
-                                toast("검색 변환: $converted")
-                            }
+                CoroutineScope(Dispatchers.IO).launch {
+                    val converted = translateKoreanToEnglishFreeOrGemini(trimmed)
+                    withContext(Dispatchers.Main) {
+                        if (!converted.isNullOrBlank()) {
+                            applyEnglishSearchToWeb(converted)
+                            toast("검색 변환: $converted")
                         }
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun translateKoreanToEnglishFreeOrGemini(koreanText: String): String? {
+        val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
+        if (apiKey.isNotBlank()) {
+            val res = callGeminiWithFallback(
+                apiKey,
+                geminiModelCandidates,
+                "다음 한국어 검색어를 풀네임으로 과장하지 말고 간결한 영문 검색어 1~2단어로만 출력하세요(설명/따옴표 금지): $koreanText"
+            )
+            val gemOut = res.text?.lines()?.firstOrNull()?.trim()
+            if (!gemOut.isNullOrBlank()) return gemOut
+        }
+        return freeTranslateText(koreanText, fromLang = "ko", toLang = "en")
+    }
+
+    private fun freeTranslateText(text: String, fromLang: String, toLang: String): String? {
+        return try {
+            val q = URLEncoder.encode(text, "UTF-8")
+            val url = URL("https://api.mymemory.translated.net/get?q=$q&langpair=$fromLang|$toLang")
+            val conn = url.openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            conn.connectTimeout = 6000
+            conn.readTimeout = 7000
+            val body = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
+            conn.disconnect()
+            if (body.isBlank()) return null
+            val translated = JSONObject(body)
+                .optJSONObject("responseData")
+                ?.optString("translatedText")
+                ?.trim()
+            if (translated.isNullOrBlank() || translated.equals(text, ignoreCase = true)) null else translated
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun lookupAniListKoreanTitle(englishTitle: String): String? {
+        return try {
+            val cleanQuery = englishTitle
+                .replace(Regex("""(?i)\b(season\s*\d+|episode\s*\d+|watch|free|anime|sub|dub)\b"""), "")
+                .trim()
+            if (cleanQuery.isBlank()) return null
+
+            val url = URL("https://graphql.anilist.co")
+            val conn = url.openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            conn.setRequestProperty("Accept", "application/json")
+            conn.doOutput = true
+            conn.connectTimeout = 6000
+            conn.readTimeout = 7000
+
+            val payload = JSONObject().apply {
+                put("query", """
+                    query (${'$'}search: String) {
+                      Media(search: ${'$'}search, type: ANIME) {
+                        title {
+                          romaji
+                          english
+                          native
+                        }
+                      }
+                    }
+                """.trimIndent())
+                put("variables", JSONObject().apply {
+                    put("search", cleanQuery)
+                })
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            val raw = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
+            conn.disconnect()
+            if (raw.isBlank()) return null
+
+            val titleObj = JSONObject(raw)
+                .optJSONObject("data")
+                ?.optJSONObject("Media")
+                ?.optJSONObject("title") ?: return null
+
+            val nativeJp = titleObj.optString("native").trim()
+            val eng = titleObj.optString("english").trim()
+            val romaji = titleObj.optString("romaji").trim()
+
+            // 무료 번역기로 일본어/영문 제목을 한국어로 변환
+            val candidateSource = when {
+                nativeJp.isNotEmpty() -> nativeJp
+                eng.isNotEmpty() -> eng
+                else -> romaji
+            }
+            val fromLang = if (nativeJp.isNotEmpty()) "ja" else "en"
+            freeTranslateText(candidateSource, fromLang = fromLang, toLang = "ko")
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -910,12 +1021,21 @@ class MainActivity : AppCompatActivity() {
         view?.evaluateJavascript(js, null)
     }
 
+    // 브레드크럼/H1/H2 기반으로 실제 애니메이션 제목을 추출해 'Stream' 같은 오인식 방지
     private fun extractAnimeMetaFromPage(view: WebView?) {
         val js = """
             (function() {
-                const epMatch = document.body.innerText.match(/Episode\s*(\d+)/i);
+                const bodyText = document.body ? document.body.innerText : '';
+                const epMatch = bodyText.match(/Episode\s*(\d+)/i);
+                const breadcrumbLinks = Array.from(document.querySelectorAll('nav a, .breadcrumb a, a[href*="/anime/"], a[href*="/series/"]'));
+                const crumbTitle = breadcrumbLinks
+                    .map(a => (a.innerText || '').trim())
+                    .find(t => t.length > 2 && !/^home$/i.test(t) && !/^episode/i.test(t));
+                const heading = document.querySelector('h1, h2');
+                const rawHeading = heading ? (heading.innerText || '').trim() : '';
+                const pickedTitle = crumbTitle || rawHeading || document.title || '';
                 return JSON.stringify({
-                    title: document.title || '',
+                    title: pickedTitle,
                     ep: epMatch ? parseInt(epMatch[1], 10) : 1
                 });
             })();
@@ -924,7 +1044,10 @@ class MainActivity : AppCompatActivity() {
             try {
                 val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\") ?: return@evaluateJavascript
                 val obj = JSONObject(cleaned)
-                currentTitle = obj.optString("title")
+                val titleCandidate = obj.optString("title").trim()
+                if (titleCandidate.isNotEmpty() && !titleCandidate.equals("Stream", ignoreCase = true)) {
+                    currentTitle = titleCandidate
+                }
                 currentEpisodeNum = obj.optInt("ep", 1)
             } catch (_: Exception) {
             }
@@ -1076,7 +1199,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 if (rawEngTitle.isBlank()) {
                     withContext(Dispatchers.Main) {
-                        toast("현재 재생 중인 애니메이션 영문 제목을 찾지 못했습니다.")
+                        toast("재생 페이지에서 애니메이션 제목을 먼저 불러와 주세요.")
                     }
                     return@launch
                 }
@@ -1171,23 +1294,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun convertEnglishTitleToKorean(apiKey: String, engTitle: String): String {
         val lower = engTitle.lowercase()
-        koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let {
-            return it.key
-        }
+        enToKoTitles.entries.firstOrNull { lower.contains(it.key) }?.let { return it.value }
+        koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let { return it.key }
+
         if (apiKey.isNotBlank()) {
-            val prompt = "다음 애니메이션 영문 제목을 애니시아 검색용 대표 한국어 제목 한 줄로만 변환하세요(부제/설명 금지): $engTitle"
-            val translated = callGeminiWithFallback(apiKey, listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"), prompt)
-                ?.lines()?.firstOrNull()?.trim()
-            if (!translated.isNullOrBlank()) return translated
+            val res = callGeminiWithFallback(
+                apiKey,
+                geminiModelCandidates,
+                "다음 애니메이션 영문 제목을 애니시아 검색용 대표 한국어 제목 한 줄로만 변환하세요(부제/설명 금지): $engTitle"
+            )
+            val gemTitle = res.text?.lines()?.firstOrNull()?.trim()
+            if (!gemTitle.isNullOrBlank()) return gemTitle
         }
+
+        lookupAniListKoreanTitle(engTitle)?.let { return it }
+        freeTranslateText(engTitle, fromLang = "en", toLang = "ko")?.let { return it }
+
         return engTitle.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
-    // 첫째: 자막 파일/트랙 본문을 확보하거나, 접근이 막힌 경우 Gemini API로 에피소드 대사 자막 생성 및 번역
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
-            toast("3. API/자동닫힘 탭에서 먼저 Gemini API 키를 저장해 주세요.")
+            toast("3. API/자동닫힘 탭에서 먼저 Gemini API 키(AIza...)를 입력하고 저장해 주세요.")
             return
         }
 
@@ -1225,21 +1354,20 @@ class MainActivity : AppCompatActivity() {
                 emptyList()
             }
 
-            // 트랙 파일이 CORS/외부 서버로 잠겨 있어도 Gemini API로 현재 작품/회차 자막 큐 생성 폴백
             if (extracted.isEmpty()) {
                 withContext(Dispatchers.Main) {
                     setTranslationProgress(20)
                     statusTextView.text = "트랙 직접 접근 제한 → AI 자막 생성 중..."
                 }
-                extracted = generateAiSubtitleCuesForEpisode(apiKey, currentTitle, currentEpisodeNum)
-            }
-
-            if (extracted.isEmpty()) {
-                withContext(Dispatchers.Main) {
-                    setTranslationProgress(0)
-                    toast("AI자막 생성에 실패했습니다. API 키를 확인해 주세요.")
+                val genResult = generateAiSubtitleCuesForEpisode(apiKey, currentTitle, currentEpisodeNum)
+                if (genResult.first.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        setTranslationProgress(0)
+                        toast("AI호출 실패 (${genResult.second})")
+                    }
+                    return@launch
                 }
-                return@launch
+                extracted = genResult.first
             }
 
             translateCuesWithGemini(apiKey, extracted)
@@ -1250,7 +1378,7 @@ class MainActivity : AppCompatActivity() {
         apiKey: String,
         title: String,
         episode: Int
-    ): List<SubtitleCue> {
+    ): Pair<List<SubtitleCue>, String> {
         val cleanTitle = title.ifBlank { "Anime" }
         val prompt = """
             애니메이션 '$cleanTitle' Episode $episode 의 0초부터 180초 구간에 어울리는 자연스러운 한국어 대사 자막 12줄을 만들어 주세요.
@@ -1261,13 +1389,10 @@ class MainActivity : AppCompatActivity() {
             4.5|8.5|준비 다 됐어?
         """.trimIndent()
 
-        val raw = callGeminiWithFallback(
-            apiKey,
-            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"),
-            prompt
-        ) ?: return emptyList()
+        val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
+        val raw = callRes.text ?: return Pair(emptyList(), callRes.lastErrorSummary)
 
-        return raw.lines().mapNotNull { line ->
+        val parsed = raw.lines().mapNotNull { line ->
             val parts = line.split("|")
             if (parts.size < 3) return@mapNotNull null
             val startSec = parts[0].trim().toDoubleOrNull() ?: return@mapNotNull null
@@ -1280,6 +1405,7 @@ class MainActivity : AppCompatActivity() {
                 text = text
             )
         }
+        return Pair(parsed, callRes.lastErrorSummary)
     }
 
     private suspend fun fetchTrackViaWebView(targetUrl: String): String =
@@ -1393,7 +1519,6 @@ class MainActivity : AppCompatActivity() {
         val translatedAll = mutableListOf<SubtitleCue>()
         val chunkSize = 25
         val total = sourceCues.size
-        val models = listOf("gemini-2.5-flash", "gemini-2.5-flash-lite")
 
         var i = 0
         while (i < total) {
@@ -1407,10 +1532,11 @@ class MainActivity : AppCompatActivity() {
                 $linesPayload
             """.trimIndent()
 
-            val translatedText = callGeminiWithFallback(apiKey, models, prompt)
+            val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
+            val translatedText = callRes.text
             if (translatedText == null) {
                 withContext(Dispatchers.Main) {
-                    toast("AI번역 중 오류가 발생했습니다. API 키와 한도를 확인해 주세요.")
+                    toast("AI번역 오류 (${callRes.lastErrorSummary})")
                 }
                 return
             }
@@ -1442,7 +1568,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): String? {
+    private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): GeminiCallResult {
+        var lastErr = "응답 없음"
         for (model in models) {
             try {
                 val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
@@ -1464,7 +1591,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
 
-                if (conn.responseCode == 200) {
+                val code = conn.responseCode
+                if (code == 200) {
                     val resJson = JSONObject(conn.inputStream.bufferedReader().readText())
                     val text = resJson.optJSONArray("candidates")
                         ?.optJSONObject(0)
@@ -1473,14 +1601,29 @@ class MainActivity : AppCompatActivity() {
                         ?.optJSONObject(0)
                         ?.optString("text")
                     conn.disconnect()
-                    if (!text.isNullOrBlank()) return text
+                    if (!text.isNullOrBlank()) {
+                        return GeminiCallResult(text = text, lastErrorSummary = "OK ($model)")
+                    }
+                    lastErr = "$model 빈 응답"
                 } else {
+                    val errRaw = try {
+                        conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
                     conn.disconnect()
+                    val apiMsg = try {
+                        JSONObject(errRaw).optJSONObject("error")?.optString("message").orEmpty()
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    lastErr = "HTTP $code ($model)${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}"
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                lastErr = "$model 예외: ${e.message}"
             }
         }
-        return null
+        return GeminiCallResult(text = null, lastErrorSummary = lastErr)
     }
 
     private fun updateSubtitleAtCurrentTime() {
