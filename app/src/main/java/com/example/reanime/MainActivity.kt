@@ -102,8 +102,9 @@ class MainActivity : AppCompatActivity() {
     private var isFullscreenMode: Boolean = false
 
     private var syncOffsetSec: Double = 0.0
-    private var fontSizeSp: Float = 18f
-    private var verticalMarginPx: Int = 140
+    private var fontSizeSp: Float = 17f
+    // 세로 모드에서도 영상 하단(영어 자막 위치) 근처에 뜨도록 기본 마진 설정
+    private var verticalMarginPx: Int = 520
     private var autoCloseSeconds: Int = 3
     private var autoCloseEnabled: Boolean = true
 
@@ -265,8 +266,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadSavedSettings() {
         syncOffsetSec = prefs.getFloat("sync_sec", 0f).toDouble()
-        fontSizeSp = prefs.getFloat("font_sp", 18f)
-        verticalMarginPx = prefs.getInt("pos_y_px", 140)
+        fontSizeSp = prefs.getFloat("font_sp", 17f)
+        verticalMarginPx = prefs.getInt("pos_y_px", 520)
         autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
         autoCloseEnabled = prefs.getBoolean("auto_close_enabled", true)
     }
@@ -338,9 +339,20 @@ class MainActivity : AppCompatActivity() {
         progressPercentText.text = "$clamped%"
     }
 
+    private fun sanitizeSubtitleText(raw: String): String =
+        raw.replace(Regex("""<[^>]+>"""), "")
+            .replace(Regex("""\{[^}]*\}"""), "")
+            .replace(Regex("""[ \t]+"""), " ")
+            .trim()
+
     private fun activateKoreanSubtitleOverlay(loadedCues: List<SubtitleCue>, labelPrefix: String) {
-        if (loadedCues.isEmpty()) return
-        cues = loadedCues.sortedBy { it.startMs }
+        val cleaned = loadedCues
+            .map { it.copy(text = sanitizeSubtitleText(it.text)) }
+            .filter { it.text.isNotEmpty() }
+            .sortedBy { it.startMs }
+        if (cleaned.isEmpty()) return
+
+        cues = cleaned
         hideEmbeddedSubsEnabled = true
         suppressEmbeddedSubtitlesInWebView()
         refreshStatusLabel()
@@ -404,8 +416,8 @@ class MainActivity : AppCompatActivity() {
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setShadowLayer(8f, 0f, 0f, Color.BLACK)
-            setBackgroundColor(Color.parseColor("#C8000000"))
-            setPadding(28, 12, 28, 12)
+            setBackgroundColor(Color.parseColor("#D8000000"))
+            setPadding(24, 10, 24, 10)
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -418,8 +430,8 @@ class MainActivity : AppCompatActivity() {
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         ).apply {
             bottomMargin = verticalMarginPx
-            leftMargin = 32
-            rightMargin = 32
+            leftMargin = 24
+            rightMargin = 24
         }
         rootLayout.addView(subtitleTextView, subParams)
 
@@ -611,7 +623,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, 0)
         }
         fontLine.addView(resettableWeightLabel("폰트 크기(초기화)") {
-            fontSizeSp = 18f
+            fontSizeSp = 17f
             subtitleTextView.textSize = fontSizeSp
             saveSettings()
             refreshStatusLabel()
@@ -637,20 +649,20 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, 0)
         }
         posLine.addView(resettableWeightLabel("자막 위치(초기화)") {
-            verticalMarginPx = 140
+            verticalMarginPx = if (isFullscreenMode) 90 else 520
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
-            toast("자막 위치가 초기화되었습니다.")
+            toast("자막 위치가 영상 자막 위치로 초기화되었습니다.")
         })
         posLine.addView(weightedMiniBtn("위치(▲)") {
-            verticalMarginPx = (verticalMarginPx + 24).coerceAtMost(900)
+            verticalMarginPx = (verticalMarginPx + 36).coerceAtMost(1100)
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
         })
         posLine.addView(weightedMiniBtn("위치(▼)") {
-            verticalMarginPx = (verticalMarginPx - 24).coerceAtLeast(16)
+            verticalMarginPx = (verticalMarginPx - 36).coerceAtLeast(16)
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
@@ -730,8 +742,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyToggleButtonStyle(fullscreen: Boolean) {
+        val wasFullscreen = isFullscreenMode
         isFullscreenMode = fullscreen
         if (fullscreen) {
+            if (!wasFullscreen && verticalMarginPx > 220) {
+                verticalMarginPx = 90
+                applySubtitleMargin()
+            }
             toggleBtn.textSize = 13f
             toggleBtn.setBackgroundColor(Color.parseColor("#44000000"))
             toggleBtn.setTextColor(Color.parseColor("#CCFFFFFF"))
@@ -746,6 +763,10 @@ class MainActivity : AppCompatActivity() {
                 rightMargin = dp(10)
             }
         } else {
+            if (wasFullscreen && verticalMarginPx < 220) {
+                verticalMarginPx = 520
+                applySubtitleMargin()
+            }
             toggleBtn.textSize = 16f
             toggleBtn.setBackgroundColor(Color.parseColor("#D9222222"))
             toggleBtn.setTextColor(Color.WHITE)
@@ -1646,7 +1667,6 @@ class MainActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
 
-            // 휴대폰 저장소 저장 없이 메모리에서 직접 자막을 읽어 송출자막으로 적용
             setDownloadListener { downloadUrl, _, _, _, _ ->
                 if (appliedInPopup) return@setDownloadListener
                 val currentReferer = this@apply.url
@@ -1812,8 +1832,8 @@ class MainActivity : AppCompatActivity() {
 
                 if (extracted.isEmpty()) {
                     val nowSec = ((if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else 0L) / 1000L).toInt()
-                    val startSec = (nowSec - 5).coerceAtLeast(0)
-                    val endSec = startSec + 90
+                    val startSec = (nowSec - 3).coerceAtLeast(0)
+                    val endSec = startSec + 60
                     withContext(Dispatchers.Main) {
                         setTranslationProgress(25)
                         statusTextView.text = "재생 구간 AI 자막 생성 중 (${startSec}s~${endSec}s)..."
@@ -1839,6 +1859,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun parseFlexibleAiSubtitleLines(raw: String, fallbackStartSec: Int, fallbackEndSec: Int): List<SubtitleCue> {
+        val pipeRegex = Regex("""^\s*(\d+(?:\.\d+)?)\s*(?:초|s)?\s*\|\s*(\d+(?:\.\d+)?)\s*(?:초|s)?\s*\|\s*(.+)$""")
+        val dashRegex = Regex("""^\s*(\d{1,2}):(\d{2})\s*[-~–]\s*(\d{1,2}):(\d{2})\s*[:|]\s*(.+)$""")
+        val out = mutableListOf<SubtitleCue>()
+        var cursorMs = fallbackStartSec * 1000L
+        val stepMs = (((fallbackEndSec - fallbackStartSec).coerceAtLeast(15) * 1000L) / 20L).coerceAtLeast(2000L)
+
+        for (rawLine in raw.lines()) {
+            val line = rawLine.trim().removePrefix("```").removeSuffix("```").trim()
+            if (line.isEmpty()) continue
+
+            val pMatch = pipeRegex.find(line)
+            if (pMatch != null) {
+                val sMs = ((pMatch.groupValues[1].toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+                val eMs = ((pMatch.groupValues[2].toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+                val txt = sanitizeSubtitleText(pMatch.groupValues[3])
+                if (txt.isNotEmpty() && eMs > sMs) {
+                    out.add(SubtitleCue(sMs, eMs, txt))
+                    continue
+                }
+            }
+
+            val dMatch = dashRegex.find(line)
+            if (dMatch != null) {
+                val sMs = (dMatch.groupValues[1].toLong() * 60 + dMatch.groupValues[2].toLong()) * 1000L
+                val eMs = (dMatch.groupValues[3].toLong() * 60 + dMatch.groupValues[4].toLong()) * 1000L
+                val txt = sanitizeSubtitleText(dMatch.groupValues[5])
+                if (txt.isNotEmpty() && eMs > sMs) {
+                    out.add(SubtitleCue(sMs, eMs, txt))
+                    continue
+                }
+            }
+
+            val plain = sanitizeSubtitleText(
+                line.replace(Regex("""^(?:\d+[.)]\s*|\*\s*|-\s*)"""), "")
+            )
+            if (plain.isNotEmpty() && plain.length <= 120) {
+                out.add(SubtitleCue(cursorMs, cursorMs + stepMs, plain))
+                cursorMs += stepMs
+            }
+        }
+        return out
+    }
+
     private fun generateFastAiSubtitleBlock(
         apiKey: String,
         title: String,
@@ -1848,27 +1912,15 @@ class MainActivity : AppCompatActivity() {
     ): Pair<List<SubtitleCue>, String> {
         val cleanTitle = cleanEnglishAnimeTitle(title).ifBlank { guessTitleFromUrl(webView.url) ?: "Anime" }
         val prompt = """
-            애니메이션 '$cleanTitle' Episode $episode 의 ${startSecRange}초부터 ${endSecRange}초 구간에 어울리는 자연스러운 한국어 대사 자막 24줄을 만들어 주세요.
-            반드시 아래 형식으로만 출력하세요(설명/마크다운 금지):
-            시작초|끝초|한국어대사
+            애니메이션 '$cleanTitle' Episode $episode 의 ${startSecRange}초~${endSecRange}초 구간 한국어 자막 16줄을 작성해 주세요.
+            다른 설명 없이 한 줄에 하나씩 '시작초|끝초|한국어대사' 형식으로만 출력하세요.
+            예시:
+            ${startSecRange}|${startSecRange + 3}|지금 출발하자.
         """.trimIndent()
 
         val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
         val raw = callRes.text ?: return Pair(emptyList(), callRes.lastErrorSummary)
-
-        val parsed = raw.lines().mapNotNull { line ->
-            val parts = line.split("|")
-            if (parts.size < 3) return@mapNotNull null
-            val startSec = parts[0].trim().toDoubleOrNull() ?: return@mapNotNull null
-            val endSec = parts[1].trim().toDoubleOrNull() ?: return@mapNotNull null
-            val text = parts.drop(2).joinToString("|").trim()
-            if (text.isEmpty()) null
-            else SubtitleCue(
-                startMs = (startSec * 1000.0).toLong(),
-                endMs = (endSec * 1000.0).toLong(),
-                text = text
-            )
-        }
+        val parsed = parseFlexibleAiSubtitleLines(raw, startSecRange, endSecRange)
         return Pair(parsed, callRes.lastErrorSummary)
     }
 
@@ -2007,10 +2059,12 @@ class MainActivity : AppCompatActivity() {
 
             val outLines = translatedText.lines().filter { it.isNotBlank() }
             chunk.forEachIndexed { idx, original ->
-                val candidate = outLines.getOrNull(idx)
-                    ?.replace(Regex("""^\s*\d+\s*\|\s*"""), "")
-                    ?.trim()
-                    .orEmpty()
+                val candidate = sanitizeSubtitleText(
+                    outLines.getOrNull(idx)
+                        ?.replace(Regex("""^\s*\d+\s*\|\s*"""), "")
+                        ?.trim()
+                        .orEmpty()
+                )
                 translatedAll.add(
                     original.copy(text = if (candidate.isNotEmpty()) candidate else original.text)
                 )
@@ -2032,7 +2086,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): GeminiCallResult {
-        var firstMeaningfulErr = "응답 없음"
+        var lastError = "응답 없음"
         for (model in models) {
             try {
                 val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
@@ -2067,7 +2121,7 @@ class MainActivity : AppCompatActivity() {
                     if (!text.isNullOrBlank()) {
                         return GeminiCallResult(text = text, lastErrorSummary = "OK ($model)")
                     }
-                    if (firstMeaningfulErr == "응답 없음") firstMeaningfulErr = "$model 빈 응답"
+                    lastError = "$model 빈 응답"
                 } else {
                     val errRaw = try {
                         conn.errorStream?.bufferedReader()?.readText().orEmpty()
@@ -2080,20 +2134,13 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                         ""
                     }
-                    val formatted = "HTTP $code ($model)${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}"
-                    if (code != 404 && code != 503 && firstMeaningfulErr == "응답 없음") {
-                        firstMeaningfulErr = formatted
-                    } else if (firstMeaningfulErr == "응답 없음") {
-                        firstMeaningfulErr = formatted
-                    }
+                    lastError = "HTTP $code ($model)${if (apiMsg.isNotBlank()) ": ${apiMsg.take(60)}" else ""}"
                 }
             } catch (e: Exception) {
-                if (firstMeaningfulErr == "응답 없음") {
-                    firstMeaningfulErr = "$model 예외: ${e.message}"
-                }
+                lastError = "$model 예외: ${e.message}"
             }
         }
-        return GeminiCallResult(text = null, lastErrorSummary = firstMeaningfulErr)
+        return GeminiCallResult(text = null, lastErrorSummary = lastError)
     }
 
     private fun updateSubtitleAtCurrentTime() {
@@ -2133,9 +2180,9 @@ class MainActivity : AppCompatActivity() {
     private fun renderCueForTime(videoMs: Long) {
         val adjustedMs = (videoMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(0L)
         val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs }
-            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 5000L }
+            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 3500L }
 
-        if (active != null) {
+        if (active != null && active.text.isNotBlank()) {
             subtitleTextView.text = active.text
             subtitleTextView.visibility = View.VISIBLE
             subtitleTextView.bringToFront()
