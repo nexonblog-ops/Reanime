@@ -6,7 +6,6 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -136,6 +135,9 @@ class MainActivity : AppCompatActivity() {
     private var iframeVideoTimeMs: Long = -1L
 
     @Volatile
+    private var iframeVideoPaused: Boolean = false
+
+    @Volatile
     private var lastVideoTimeUpdateElapsedMs: Long = 0L
 
     @Volatile
@@ -236,7 +238,6 @@ class MainActivity : AppCompatActivity() {
         "solo leveling" to "나 혼자만 레벨업"
     )
 
-    // RPD 한도 여유가 큰 Lite 모델을 우선 사용하고, 한도 소진 시 다음 모델로 전환
     private val geminiModelCandidates = listOf(
         "gemini-3.1-flash-lite",
         "gemini-2.5-flash-lite",
@@ -344,6 +345,7 @@ class MainActivity : AppCompatActivity() {
         cues = emptyList()
         hideEmbeddedSubsEnabled = false
         iframeVideoTimeMs = -1L
+        iframeVideoPaused = false
         lastVideoTimeUpdateElapsedMs = 0L
         fallbackWallStartMs = -1L
         fallbackCueStartMs = 0L
@@ -417,6 +419,27 @@ class MainActivity : AppCompatActivity() {
     private fun isValidSubtitleList(loadedCues: List<SubtitleCue>): Boolean {
         if (loadedCues.isEmpty()) return false
         return loadedCues.any { it.endMs > it.startMs && it.text.isNotBlank() }
+    }
+
+    /**
+     * 프리롤/타 작품 예고편 자막 트랙이 섞였는지 판별합니다.
+     * 현재 보고 있는 작품 제목과 무관한 타 작품 안내 문구가 초반에 대거 등장하면 제외합니다.
+     */
+    private fun looksLikeUnrelatedPromoTrack(cuesList: List<SubtitleCue>, currentAnimeTitle: String): Boolean {
+        if (cuesList.isEmpty()) return true
+        val headSample = cuesList.take(5).joinToString(" ") { it.text }.lowercase()
+        val lowerTitle = currentAnimeTitle.lowercase()
+        val promoMarkers = listOf(
+            "전생했더니 슬라임", "slime",
+            "호텔 인휴먼즈", "hotel inhumans",
+            "아르간테스"
+        )
+        for (marker in promoMarkers) {
+            if (headSample.contains(marker) && !lowerTitle.contains(marker)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun activateKoreanSubtitleOverlay(
@@ -501,14 +524,12 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        // 검은 배경 박스/테두리 제거: background = null, 외곽 그림자만 선명하게 적용
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setShadowLayer(8f, 0f, 0f, Color.BLACK)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#C8000000"))
-                cornerRadius = dp(6).toFloat()
-            }
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setShadowLayer(10f, 0f, 0f, Color.BLACK)
+            background = null
+            setPadding(dp(8), dp(2), dp(8), dp(2))
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -619,7 +640,7 @@ class MainActivity : AppCompatActivity() {
         page1Layout.addView(row1)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(weightedBtn("AI번역(영/일/중→한)") {
+        row2.addView(weightedBtn("AI번역") {
             resetAutoCloseTimer()
             startVideoTrackTranslation()
         })
@@ -1009,12 +1030,13 @@ class MainActivity : AppCompatActivity() {
 
     inner class PlayerBridge {
         @JavascriptInterface
-        fun onVideoTime(ms: Long) {
+        fun onVideoTime(ms: Long, paused: Boolean) {
+            iframeVideoPaused = paused
             if (ms >= 0L) {
                 val prev = iframeVideoTimeMs
                 iframeVideoTimeMs = ms
                 lastVideoTimeUpdateElapsedMs = SystemClock.elapsedRealtime()
-                if (prev < 0L || abs(ms - prev) > 2000L) {
+                if (prev < 0L || abs(ms - prev) > 1500L) {
                     resetFallbackClock(ms)
                 }
             }
@@ -1057,7 +1079,6 @@ class MainActivity : AppCompatActivity() {
                     return@post
                 }
 
-                // 웹 검색창 한글->영문 변환은 Gemini RPD를 소모하지 않도록 무료 번역만 사용
                 isSearchConverting = true
                 lastConvertedKoreanInput = trimmed
                 ioScope.launch {
@@ -1161,6 +1182,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageStarted(view, url, favicon)
                 capturedTracks.clear()
                 iframeVideoTimeMs = -1L
+                iframeVideoPaused = false
                 lastVideoTimeUpdateElapsedMs = 0L
                 lastConvertedKoreanInput = ""
                 lastAppliedEnglishQuery = ""
@@ -1340,13 +1362,24 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
+                function pickMainVideo(doc) {
+                    const videos = Array.from(doc.querySelectorAll('video'));
+                    if (videos.length === 0) return null;
+                    return videos.find(v => !v.paused && v.currentTime > 0 && (v.duration || 0) > 60)
+                        || videos.find(v => (v.duration || 0) > 60)
+                        || videos.find(v => !v.paused && v.currentTime > 0)
+                        || videos[0];
+                }
+
                 function scanDoc(doc) {
                     if (!doc) return;
                     bindSearchHooks(doc);
-                    const videos = Array.from(doc.querySelectorAll('video'));
-                    const activeVideo = videos.find(v => !v.paused && v.currentTime > 0) || videos[0];
+                    const activeVideo = pickMainVideo(doc);
                     if (activeVideo && window.ReAnimeBridge) {
-                        window.ReAnimeBridge.onVideoTime(Math.round((activeVideo.currentTime || 0) * 1000));
+                        window.ReAnimeBridge.onVideoTime(
+                            Math.round((activeVideo.currentTime || 0) * 1000),
+                            !!activeVideo.paused
+                        );
                     }
                     doc.querySelectorAll('track').forEach(t => {
                         if (t.src && window.ReAnimeBridge) {
@@ -1362,7 +1395,7 @@ class MainActivity : AppCompatActivity() {
                 window.__reanimeScanDoc = () => scanDoc(document);
                 if (!window.__reanimeHooked) {
                     window.__reanimeHooked = true;
-                    setInterval(() => scanDoc(document), 250);
+                    setInterval(() => scanDoc(document), 200);
                 }
                 scanDoc(document);
             })();
@@ -1673,12 +1706,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * 3단계 제목 변환으로 Gemini API 한도를 절약하면서 오역 누락을 보완합니다:
-     * 1단계: 내장 사전/키워드 매핑 (API 0회)
-     * 2단계: 무료 번역 (API 0회) -> 실제 애니시아 검색까지 시도
-     * 3단계: 1·2단계로 애니시아 검색 결과가 없을 때만 Gemini로 제목 보완 (1회)
-     */
     private fun fetchSubtitleFromAnissia(
         manualQuery: String?,
         targetEpisode: Int,
@@ -1720,7 +1747,6 @@ class MainActivity : AppCompatActivity() {
 
                 var candidates = searchAnissiaCandidates(korKeyword)
 
-                // 1·2단계(사전/무료번역)에서 결과가 0건이고 영문 원제였다면 3단계(Gemini 1회 보완) 시도
                 if (candidates.isEmpty() && !containsKorean(sourceTitle) && apiKey.isNotBlank()) {
                     val geminiTitle = refineEnglishTitleWithGeminiOnce(apiKey, sourceTitle)
                     if (!geminiTitle.isNullOrBlank() && geminiTitle != korKeyword) {
@@ -1969,9 +1995,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /**
-     * 1단계(내장 사전) + 2단계(무료 번역)까지만 사용해 Gemini RPD를 아끼는 제목 변환
-     */
     private fun convertEnglishTitleToKoreanFreeFirst(engTitle: String): String {
         val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
         val lower = cleanedEng.lowercase()
@@ -1987,9 +2010,6 @@ class MainActivity : AppCompatActivity() {
         return cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
-    /**
-     * 3단계: 1·2단계 검색 결과가 없을 때만 1회 호출해 한국어 정식 제목을 보완
-     */
     private fun refineEnglishTitleWithGeminiOnce(apiKey: String, engTitle: String): String? {
         val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
         val res = callGeminiWithFallback(
@@ -2002,8 +2022,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 동영상 자체에 들어있는 영어(1순위), 일어/중국어(2순위) 자막 트랙을 추출해
-     * 원본 타임코드(startMs~endMs)를 그대로 유지한 채 한국어로 번역합니다.
+     * 현재 재생 중인 본편 비디오의 활성 자막 트랙을 최우선으로 추출하고,
+     * 프리롤/예고편 자막(전생슬 등 타 작품 안내 트랙)이 섞이지 않도록 필터링합니다.
      */
     private fun startVideoTrackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
@@ -2020,62 +2040,61 @@ class MainActivity : AppCompatActivity() {
         translateJob = ioScope.launch {
             try {
                 withContext(Dispatchers.Main) {
-                    statusTextView.text = "동영상 영어/일어/중국어 자막 트랙 탐색 중..."
+                    statusTextView.text = "본편 자막 트랙 탐색 중..."
                 }
-
-                val sortedTracks = capturedTracks.values
-                    .filter { isAllowedTargetTrackLang(it.langHint) }
-                    .sortedWith(
-                        compareByDescending<CapturedTrackInfo> { trackLangPriority(it.langHint) }
-                            .thenByDescending { it.capturedAt }
-                    )
 
                 var extractedCues: List<SubtitleCue> = emptyList()
-                var detectedLangLabel = "영/일/중"
+                var detectedLangLabel = "자막"
 
-                for (track in sortedTracks) {
-                    var rawSubText = fetchTrackViaWebView(track.url)
-                    if (rawSubText.isBlank()) {
-                        rawSubText = fetchTrackViaHttp(track.url, track.referer)
-                    }
-                    if (rawSubText.isNotBlank()) {
-                        val parsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
-                            parseAss(rawSubText)
-                        } else {
-                            parseSrtOrVtt(rawSubText)
-                        }
-                        if (isValidSubtitleList(parsed)) {
-                            extractedCues = parsed
-                            detectedLangLabel = when (track.langHint) {
-                                "en" -> "영어"
-                                "ja" -> "일어"
-                                "zh" -> "중국어"
-                                else -> "자막트랙"
-                            }
-                            break
-                        }
+                // 1순위: 현재 화면에서 재생 중인 메인 <video>의 활성 textTracks에서 직접 추출
+                val domTrackRaw = extractCuesFromVideoTextTracks()
+                if (domTrackRaw.isNotBlank()) {
+                    val parsed = parseSrtOrVtt(domTrackRaw)
+                    if (isValidSubtitleList(parsed) && !looksLikeUnrelatedPromoTrack(parsed, currentTitle)) {
+                        extractedCues = parsed
                     }
                 }
 
+                // 2순위: 네트워크로 캡처된 트랙 중 가장 최근에 로드된(capturedAt 최신순) 본편 트랙 사용
                 if (extractedCues.isEmpty()) {
-                    val domTrackRaw = extractCuesFromVideoTextTracks()
-                    if (domTrackRaw.isNotBlank()) {
-                        val parsed = parseSrtOrVtt(domTrackRaw)
-                        if (isValidSubtitleList(parsed)) {
-                            extractedCues = parsed
+                    val sortedTracks = capturedTracks.values
+                        .filter { isAllowedTargetTrackLang(it.langHint) }
+                        .sortedWith(
+                            compareByDescending<CapturedTrackInfo> { it.capturedAt / 3000L }
+                                .thenByDescending { trackLangPriority(it.langHint) }
+                                .thenByDescending { it.capturedAt }
+                        )
+
+                    for (track in sortedTracks) {
+                        var rawSubText = fetchTrackViaWebView(track.url)
+                        if (rawSubText.isBlank()) {
+                            rawSubText = fetchTrackViaHttp(track.url, track.referer)
+                        }
+                        if (rawSubText.isNotBlank()) {
+                            val parsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
+                                parseAss(rawSubText)
+                            } else {
+                                parseSrtOrVtt(rawSubText)
+                            }
+                            if (isValidSubtitleList(parsed) && !looksLikeUnrelatedPromoTrack(parsed, currentTitle)) {
+                                extractedCues = parsed
+                                detectedLangLabel = when (track.langHint) {
+                                    "en" -> "영어"
+                                    "ja" -> "일어"
+                                    "zh" -> "중국어"
+                                    else -> "자막트랙"
+                                }
+                                break
+                            }
                         }
                     }
-                }
-
-                if (extractedCues.isEmpty() && cues.isNotEmpty()) {
-                    extractedCues = cues.toList()
                 }
 
                 if (extractedCues.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         setTranslationProgress(0)
-                        statusTextView.text = "추출 가능한 자막 트랙 없음 (영상 내 고정 자막일 수 있음)"
-                        toast("동영상에서 추출 가능한 영/일/중 자막 트랙을 찾지 못했습니다.")
+                        statusTextView.text = "추출 가능한 본편 자막 트랙 없음"
+                        toast("본편 자막 트랙을 찾지 못했습니다. 영상 재생 후 다시 눌러주세요.")
                     }
                     return@launch
                 }
@@ -2158,6 +2177,7 @@ class MainActivity : AppCompatActivity() {
                         const out = [];
                         function langScore(tr) {
                             const s = ((tr.language || '') + ' ' + (tr.label || '')).toLowerCase();
+                            if (tr.mode === 'showing') return 200;
                             if (/\b(en|eng|english)\b/.test(s)) return 100;
                             if (/\b(ja|jp|jpn|japanese)\b/.test(s)) return 70;
                             if (/\b(zh|chi|zho|chs|cht|chinese)\b/.test(s)) return 60;
@@ -2165,8 +2185,10 @@ class MainActivity : AppCompatActivity() {
                         }
                         function collectFromDoc(doc) {
                             if (!doc) return;
-                            doc.querySelectorAll('video').forEach(v => {
-                                if (!v.textTracks || v.textTracks.length === 0) return;
+                            const videos = Array.from(doc.querySelectorAll('video'))
+                                .sort((a, b) => (b.duration || 0) - (a.duration || 0));
+                            for (const v of videos) {
+                                if (!v.textTracks || v.textTracks.length === 0) continue;
                                 const tracks = Array.from(v.textTracks).sort((a, b) => langScore(b) - langScore(a));
                                 for (const tr of tracks) {
                                     if (tr.mode === 'disabled') tr.mode = 'hidden';
@@ -2187,7 +2209,7 @@ class MainActivity : AppCompatActivity() {
                                         return;
                                     }
                                 }
-                            });
+                            }
                             doc.querySelectorAll('iframe').forEach(f => {
                                 try { collectFromDoc(f.contentDocument); } catch (e) {}
                             });
@@ -2213,7 +2235,6 @@ class MainActivity : AppCompatActivity() {
         sourceLangLabel: String
     ) {
         val translatedAll = mutableListOf<SubtitleCue>()
-        // RPD 요청 횟수를 최소화하기 위해 80줄 단위 대용량 청크 사용
         val chunkSize = 80
         val total = sourceCues.size
         var quotaExhaustedInSession = false
@@ -2266,13 +2287,13 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 setTranslationProgress(pct)
                 val modeTag = if (quotaExhaustedInSession) "무료폴백" else "AI번역"
-                statusTextView.text = "$modeTag($sourceLangLabel→한) $pct% (${translatedAll.size}/$total)"
+                statusTextView.text = "$modeTag $pct% (${translatedAll.size}/$total)"
             }
         }
 
         withContext(Dispatchers.Main) {
             setTranslationProgress(100)
-            val finalPrefix = if (quotaExhaustedInSession) "번역(한도초과→무료폴백)" else "AI번역($sourceLangLabel→한)"
+            val finalPrefix = if (quotaExhaustedInSession) "번역(무료폴백)" else "AI번역"
             activateKoreanSubtitleOverlay(
                 loadedCues = translatedAll,
                 labelPrefix = finalPrefix,
@@ -2387,6 +2408,13 @@ class MainActivity : AppCompatActivity() {
         val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2000L
         if (hasFreshVideoTime) {
             renderCueForTime(iframeVideoTimeMs)
+            return
+        }
+
+        if (iframeVideoPaused) {
+            if (iframeVideoTimeMs >= 0L) {
+                renderCueForTime(iframeVideoTimeMs)
+            }
             return
         }
 
