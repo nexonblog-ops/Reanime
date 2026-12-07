@@ -4,6 +4,8 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -14,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
+import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -47,6 +50,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -167,6 +171,8 @@ class MainActivity : AppCompatActivity() {
         "호텔" to "Hotel",
         "인휴먼즈" to "Inhumans",
         "호텔 인휴먼즈" to "Hotel Inhumans",
+        "귀족" to "Aristocrat",
+        "감정 스킬" to "Appraisal Skill",
         "진격" to "Attack on Titan",
         "거인" to "Titan",
         "나루토" to "Naruto",
@@ -201,11 +207,13 @@ class MainActivity : AppCompatActivity() {
         "도쿄 리벤저스" to "Tokyo Revengers",
         "기생수" to "Parasyte",
         "일곱 개의 대죄" to "Seven Deadly Sins",
-        "귀족" to "Aristocrat",
         "여신" to "Goddess"
     )
 
     private val enToKoTitles = mapOf(
+        "reincarnated as a aristocrat" to "귀족으로 환생한 나는 감정 스킬을 사용해 출세한다",
+        "reincarnated aristocrat" to "귀족으로 환생한 나는 감정 스킬을 사용해 출세한다",
+        "appraisal skill" to "귀족으로 환생한 나는 감정 스킬을 사용해 출세한다",
         "the angel next door spoils me rotten" to "옆집 천사",
         "hotel inhumans" to "호텔 인휴먼즈",
         "that time i got reincarnated as a slime" to "전생했더니 슬라임이었던 건에 대하여",
@@ -351,11 +359,15 @@ class MainActivity : AppCompatActivity() {
         if (cleaned.isNotBlank() && (forceReplace || anissiaQueryInput.text.isNullOrBlank())) {
             anissiaQueryInput.setText(cleaned)
         }
-        anissiaEpInput.setText(currentEpisodeNum.toString())
+        if (currentEpisodeNum > 0) {
+            anissiaEpInput.setText(currentEpisodeNum.toString())
+        }
     }
 
     private fun openPanel() {
-        extractAnimeMetaFromPage(webView)
+        extractAnimeMetaFromPage(webView) {
+            syncSearchBoxWithCurrentAnime(forceReplace = false)
+        }
         syncSearchBoxWithCurrentAnime(forceReplace = false)
         panelContainer.visibility = View.VISIBLE
         toggleBtn.visibility = View.GONE
@@ -581,7 +593,11 @@ class MainActivity : AppCompatActivity() {
         })
         row1.addView(weightedBtn("애니시아 자동자막") {
             resetAutoCloseTimer()
-            fetchSubtitleFromAnissia(null, currentEpisodeNum, forceSelectionDialog = true)
+            extractAnimeMetaFromPage(webView) {
+                val ep = anissiaEpInput.text.toString().trim().toIntOrNull() ?: currentEpisodeNum
+                val q = anissiaQueryInput.text.toString().trim().ifBlank { null }
+                fetchSubtitleFromAnissia(q, ep, forceSelectionDialog = true)
+            }
         })
         page1Layout.addView(row1)
 
@@ -1031,7 +1047,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun isReasonableShortTranslation(candidate: String?): Boolean {
         if (candidate.isNullOrBlank()) return false
-        return candidate.length <= 45 && candidate.split(Regex("""\s+""")).size <= 5
+        return candidate.length <= 55 && candidate.split(Regex("""\s+""")).size <= 7
     }
 
     private fun freeTranslateText(text: String, fromLang: String, toLang: String): String? {
@@ -1222,9 +1238,19 @@ class MainActivity : AppCompatActivity() {
     private fun guessTitleFromUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
         val path = Uri.parse(url).path.orEmpty()
-        val slug = path.split("/").lastOrNull { it.isNotBlank() && !it.startsWith("episode", ignoreCase = true) } ?: return null
-        val cleaned = slug.replace(Regex("""[-_]+"""), " ").trim()
+        val slug = path.split("/")
+            .lastOrNull { it.isNotBlank() && !it.startsWith("episode", ignoreCase = true) }
+            ?: return null
+        val cleaned = slug
+            .replace(Regex("""(?i)-episode-\d+.*$"""), "")
+            .replace(Regex("""[-_]+"""), " ")
+            .trim()
         return if (cleaned.length >= 2 && !cleaned.equals("reanime", ignoreCase = true)) cleaned else null
+    }
+
+    private fun extractEpisodeFromUrl(url: String?): Int? {
+        if (url.isNullOrBlank()) return null
+        return Regex("""(?i)episode[-_\s]*(\d+)""").find(url)?.groupValues?.get(1)?.toIntOrNull()
     }
 
     private fun injectAllFramesHook(view: WebView?) {
@@ -1298,18 +1324,20 @@ class MainActivity : AppCompatActivity() {
         view?.evaluateJavascript(js, null)
     }
 
-    private fun extractAnimeMetaFromPage(view: WebView?) {
+    private fun extractAnimeMetaFromPage(view: WebView?, onDone: (() -> Unit)? = null) {
+        val urlEp = extractEpisodeFromUrl(view?.url)
+        val urlTitle = guessTitleFromUrl(view?.url)
         val js = """
             (function() {
                 const bodyText = document.body ? document.body.innerText : '';
-                const epMatch = bodyText.match(/Episode\s*(\d+)/i);
+                const epMatch = bodyText.match(/(?:Episode|Ep\.?|제)\s*(\d+)/i);
                 const homeCrumb = Array.from(document.querySelectorAll('a, span, li, div'))
                     .map(el => (el.innerText || '').trim())
-                    .find(t => /^home\s*>\s*.+/i.test(t) && t.length < 140);
+                    .find(t => /^home\s*>\s*.+/i.test(t) && t.length < 180);
                 let pickedTitle = '';
                 if (homeCrumb) {
                     const parts = homeCrumb.split('>').map(s => s.trim()).filter(Boolean);
-                    pickedTitle = parts.find(p => !/^home$/i.test(p) && !/^episode\s*\d+/i.test(p)) || '';
+                    pickedTitle = parts.find(p => !/^home$/i.test(p) && !/^(?:episode|ep\.?)\s*\d+/i.test(p)) || '';
                 }
                 if (!pickedTitle) {
                     const heading = document.querySelector('h1, h2');
@@ -1320,32 +1348,41 @@ class MainActivity : AppCompatActivity() {
                 }
                 return JSON.stringify({
                     title: pickedTitle,
-                    ep: epMatch ? parseInt(epMatch[1], 10) : 1
+                    ep: epMatch ? parseInt(epMatch[1], 10) : 0
                 });
             })();
         """.trimIndent()
         view?.evaluateJavascript(js) { raw ->
             try {
-                val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\") ?: return@evaluateJavascript
-                val obj = JSONObject(cleaned)
-                val titleCandidate = obj.optString("title").trim()
-                if (titleCandidate.isNotEmpty() && !titleCandidate.equals("Stream", ignoreCase = true)) {
-                    val normKey = cleanEnglishAnimeTitle(titleCandidate).lowercase()
+                val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\")
+                val obj = if (!cleaned.isNullOrBlank()) JSONObject(cleaned) else JSONObject()
+                val rawTitle = obj.optString("title").trim().ifBlank { urlTitle.orEmpty() }
+                if (rawTitle.isNotEmpty() && !rawTitle.equals("Stream", ignoreCase = true)) {
+                    val cleanTitle = cleanEnglishAnimeTitle(rawTitle)
+                    val normKey = cleanTitle.lowercase()
                     if (normKey.isNotEmpty() && normKey != lastTrackedTitleKey) {
                         lastTrackedTitleKey = normKey
-                        currentTitle = titleCandidate
-                        clearSubtitlesForNewAnime(titleCandidate)
-                    } else {
-                        currentTitle = titleCandidate
+                        currentTitle = cleanTitle
+                        clearSubtitlesForNewAnime(cleanTitle)
+                    } else if (cleanTitle.isNotEmpty()) {
+                        currentTitle = cleanTitle
                     }
                 }
-                currentEpisodeNum = obj.optInt("ep", 1)
-                if (::anissiaEpInput.isInitialized && anissiaEpInput.text.isNullOrBlank()) {
+                val parsedEp = obj.optInt("ep", 0)
+                val resolvedEp = when {
+                    parsedEp > 0 -> parsedEp
+                    (urlEp ?: 0) > 0 -> urlEp!!
+                    else -> currentEpisodeNum.coerceAtLeast(1)
+                }
+                currentEpisodeNum = resolvedEp
+                if (::anissiaEpInput.isInitialized) {
                     anissiaEpInput.setText(currentEpisodeNum.toString())
                 }
             } catch (_: Exception) {
+            } finally {
+                onDone?.invoke()
             }
-        }
+        } ?: onDone?.invoke()
     }
 
     private fun isAdUrl(url: String?): Boolean {
@@ -1545,6 +1582,18 @@ class MainActivity : AppCompatActivity() {
             .trim()
     }
 
+    private fun rankAnissiaCandidates(items: List<AnissiaAnimeItem>, keyword: String): List<AnissiaAnimeItem> {
+        val tokens = keyword.split(Regex("""\s+""")).map { it.trim() }.filter { it.length >= 2 }
+        return items.sortedByDescending { item ->
+            var score = 0
+            if (item.subject.contains(keyword, ignoreCase = true)) score += 100
+            for (tk in tokens) {
+                if (item.subject.contains(tk, ignoreCase = true)) score += 25
+            }
+            score
+        }
+    }
+
     private fun searchAnissiaCandidates(query: String): List<AnissiaAnimeItem> {
         if (query.isBlank()) return emptyList()
         return try {
@@ -1568,7 +1617,7 @@ class MainActivity : AppCompatActivity() {
                     out.add(AnissiaAnimeItem(no, subj))
                 }
             }
-            out
+            rankAnissiaCandidates(out, query)
         } catch (_: Exception) {
             emptyList()
         }
@@ -1666,17 +1715,21 @@ class MainActivity : AppCompatActivity() {
                 capConn.disconnect()
 
                 val captions = capJson.optJSONArray("data") ?: JSONArray()
-                var targetDownloadUrl = ""
+                var exactEpUrl = ""
+                var fallbackUrl = ""
                 for (i in 0 until captions.length()) {
                     val item = captions.getJSONObject(i)
                     val epNum = Regex("""\d+""").find(item.optString("episode", ""))?.value?.toIntOrNull()
                     val website = item.optString("website", "")
-                    if (website.startsWith("http") && (epNum == targetEpisode || targetDownloadUrl.isEmpty())) {
-                        targetDownloadUrl = website
-                        if (epNum == targetEpisode) break
+                    if (website.startsWith("http")) {
+                        if (fallbackUrl.isEmpty()) fallbackUrl = website
+                        if (epNum == targetEpisode && exactEpUrl.isEmpty()) {
+                            exactEpUrl = website
+                        }
                     }
                 }
 
+                val targetDownloadUrl = exactEpUrl.ifBlank { fallbackUrl }
                 if (targetDownloadUrl.isBlank()) {
                     withContext(Dispatchers.Main) {
                         isBusyWork = false
@@ -1692,8 +1745,8 @@ class MainActivity : AppCompatActivity() {
                 if (parsed.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
                         isBusyWork = false
-                        activateKoreanSubtitleOverlay(parsed, "애니시아: $matchedSubject")
-                        toast("애니시아 자막 적용 완료: $matchedSubject (${cues.size}줄)")
+                        activateKoreanSubtitleOverlay(parsed, "애니시아: $matchedSubject ${targetEpisode}화")
+                        toast("애니시아 자막 적용 완료: $matchedSubject ${targetEpisode}화 (${cues.size}줄)")
                         resetAutoCloseTimer()
                     }
                     return@launch
@@ -1874,6 +1927,31 @@ class MainActivity : AppCompatActivity() {
         return cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
+    private suspend fun captureWebViewJpegBase64(): String? =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                try {
+                    val prevVis = subtitleTextView.visibility
+                    subtitleTextView.visibility = View.GONE
+                    val targetView: View = customView ?: webView
+                    val w = targetView.width.coerceAtLeast(1)
+                    val h = targetView.height.coerceAtLeast(1)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bmp)
+                    targetView.draw(canvas)
+                    subtitleTextView.visibility = prevVis
+
+                    val out = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 75, out)
+                    bmp.recycle()
+                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                    if (cont.isActive) cont.resume(b64)
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+        }
+
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
@@ -1884,13 +1962,13 @@ class MainActivity : AppCompatActivity() {
         translateJob?.cancel()
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
-        setTranslationProgress(10)
+        setTranslationProgress(15)
         translateJob = ioScope.launch {
             try {
                 withContext(Dispatchers.Main) {
                     hideEmbeddedSubsEnabled = true
                     suppressEmbeddedSubtitlesInWebView()
-                    statusTextView.text = "자체 자막 트랙 추출 중..."
+                    statusTextView.text = "영어 자막 트랙 및 화면 자막 확인 중..."
                 }
 
                 val urls = capturedTrackUrls.keys.toList()
@@ -1910,7 +1988,7 @@ class MainActivity : AppCompatActivity() {
                     rawSubText = extractActiveCuesFromWebViewTracks()
                 }
 
-                var extracted = if (rawSubText.isNotBlank()) {
+                val extracted = if (rawSubText.isNotBlank()) {
                     if (englishUrl?.lowercase()?.endsWith(".ass") == true) {
                         parseAss(rawSubText)
                     } else {
@@ -1920,27 +1998,38 @@ class MainActivity : AppCompatActivity() {
                     emptyList()
                 }
 
-                if (extracted.isEmpty()) {
-                    val nowSec = ((if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else 0L) / 1000L).toInt()
-                    val startSec = (nowSec - 3).coerceAtLeast(0)
-                    val endSec = startSec + 60
-                    withContext(Dispatchers.Main) {
-                        setTranslationProgress(25)
-                        statusTextView.text = "재생 구간 AI 자막 생성 중 (${startSec}s~${endSec}s)..."
-                    }
-                    val genResult = generateFastAiSubtitleBlock(apiKey, currentTitle, currentEpisodeNum, startSec, endSec)
-                    if (genResult.first.isEmpty()) {
-                        withContext(Dispatchers.Main) {
-                            setTranslationProgress(0)
-                            statusTextView.text = "AI번역 실패: ${genResult.second}"
-                            toast("AI번역 실패 (${genResult.second})")
-                        }
-                        return@launch
-                    }
-                    extracted = genResult.first
+                if (extracted.isNotEmpty()) {
+                    translateCuesWithGeminiFast(apiKey, extracted)
+                    return@launch
                 }
 
-                translateCuesWithGeminiFast(apiKey, extracted)
+                withContext(Dispatchers.Main) {
+                    setTranslationProgress(40)
+                    statusTextView.text = "화면 속 영어 자막 인식 및 번역 중..."
+                }
+
+                val nowMs = if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else 0L
+                val frameBase64 = captureWebViewJpegBase64()
+                val screenSubResult = translateScreenEnglishSubtitleWithGemini(
+                    apiKey = apiKey,
+                    jpegBase64 = frameBase64,
+                    currentMs = nowMs
+                )
+
+                if (screenSubResult.first.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        setTranslationProgress(0)
+                        statusTextView.text = "AI번역 실패: ${screenSubResult.second}"
+                        toast("AI번역 실패 (${screenSubResult.second})")
+                    }
+                    return@launch
+                }
+
+                withContext(Dispatchers.Main) {
+                    setTranslationProgress(100)
+                    activateKoreanSubtitleOverlay(screenSubResult.first, "AI번역(화면영어)")
+                    toast("화면 영어 자막 번역 완료 (${cues.size}줄)")
+                }
             } finally {
                 withContext(Dispatchers.Main) {
                     isBusyWork = false
@@ -1950,12 +2039,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun translateScreenEnglishSubtitleWithGemini(
+        apiKey: String,
+        jpegBase64: String?,
+        currentMs: Long
+    ): Pair<List<SubtitleCue>, String> {
+        val startSec = (currentMs / 1000L).toInt().coerceAtLeast(0)
+        val prompt = """
+            이 영상 화면 하단/중앙에 표시된 영어 자막(영어 대사)을 정확히 읽고 자연스러운 한국어 자막으로 번역하세요.
+            일본어 인명은 '성 + 이름' 순서로 표기하세요.
+            현재 영상 재생 시각은 ${startSec}초입니다.
+            출력 형식은 반드시 아래처럼만 한 줄씩 작성하세요(설명이나 마크다운 금지):
+            ${startSec}|${startSec + 4}|번역된 한국어 대사
+        """.trimIndent()
+
+        val callRes = callGeminiWithFallback(
+            apiKey = apiKey,
+            models = geminiModelCandidates,
+            prompt = prompt,
+            imageBase64Jpeg = jpegBase64
+        )
+        val raw = callRes.text
+        if (raw != null) {
+            val parsed = parseFlexibleAiSubtitleLines(raw, startSec, startSec + 12)
+                .filter { !it.text.contains("장면 (") }
+            if (parsed.isNotEmpty()) {
+                return Pair(parsed, callRes.lastErrorSummary)
+            }
+        }
+        return Pair(emptyList(), callRes.lastErrorSummary)
+    }
+
     private fun parseFlexibleAiSubtitleLines(raw: String, fallbackStartSec: Int, fallbackEndSec: Int): List<SubtitleCue> {
         val pipeRegex = Regex("""^\s*(\d+(?:\.\d+)?)\s*(?:초|s)?\s*\|\s*(\d+(?:\.\d+)?)\s*(?:초|s)?\s*\|\s*(.+)$""")
         val dashRegex = Regex("""^\s*(\d{1,2}):(\d{2})\s*[-~–]\s*(\d{1,2}):(\d{2})\s*[:|]\s*(.+)$""")
         val out = mutableListOf<SubtitleCue>()
         var cursorMs = fallbackStartSec * 1000L
-        val stepMs = (((fallbackEndSec - fallbackStartSec).coerceAtLeast(15) * 1000L) / 16L).coerceAtLeast(2500L)
+        val stepMs = (((fallbackEndSec - fallbackStartSec).coerceAtLeast(8) * 1000L) / 4L).coerceAtLeast(3000L)
 
         for (rawLine in raw.lines()) {
             val line = rawLine.trim().removePrefix("```").removeSuffix("```").trim()
@@ -1986,48 +2106,12 @@ class MainActivity : AppCompatActivity() {
             val plain = sanitizeSubtitleText(
                 line.replace(Regex("""^(?:\d+[.)]\s*|\*\s*|-\s*)"""), "")
             )
-            if (plain.isNotEmpty() && plain.length <= 120) {
+            if (plain.isNotEmpty() && plain.length <= 120 && !plain.contains("장면 (")) {
                 out.add(SubtitleCue(cursorMs, cursorMs + stepMs, plain))
                 cursorMs += stepMs
             }
         }
         return out
-    }
-
-    private fun generateFastAiSubtitleBlock(
-        apiKey: String,
-        title: String,
-        episode: Int,
-        startSecRange: Int,
-        endSecRange: Int
-    ): Pair<List<SubtitleCue>, String> {
-        val cleanTitle = cleanEnglishAnimeTitle(title).ifBlank { guessTitleFromUrl(webView.url) ?: "Anime" }
-        val prompt = """
-            애니 '$cleanTitle' ${episode}화 ${startSecRange}~${endSecRange}초 한국어 자막 12줄을 '시작초|끝초|대사' 형식으로만 출력하세요.
-            예: ${startSecRange}|${startSecRange + 3}|출발하자.
-        """.trimIndent()
-
-        val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
-        val raw = callRes.text
-        if (raw != null) {
-            val parsed = parseFlexibleAiSubtitleLines(raw, startSecRange, endSecRange)
-            if (parsed.isNotEmpty()) return Pair(parsed, callRes.lastErrorSummary)
-        }
-
-        val fallbackSample = freeTranslateText(
-            "$cleanTitle episode $episode scene",
-            fromLang = "en",
-            toLang = "ko"
-        )
-        if (!fallbackSample.isNullOrBlank()) {
-            val step = 4000L
-            val list = (0 until 8).map { idx ->
-                val s = (startSecRange * 1000L) + idx * step
-                SubtitleCue(s, s + step - 200L, "$fallbackSample (${idx + 1})")
-            }
-            return Pair(list, "무료폴백(${callRes.lastErrorSummary})")
-        }
-        return Pair(emptyList(), callRes.lastErrorSummary)
     }
 
     private suspend fun fetchTrackViaWebView(targetUrl: String): String =
@@ -2191,7 +2275,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): GeminiCallResult {
+    private fun callGeminiWithFallback(
+        apiKey: String,
+        models: List<String>,
+        prompt: String,
+        imageBase64Jpeg: String? = null
+    ): GeminiCallResult {
         var lastError = "응답 없음"
         val useHeaderAuth = apiKey.startsWith("AQ.")
         for (model in models) {
@@ -2212,12 +2301,21 @@ class MainActivity : AppCompatActivity() {
                 conn.connectTimeout = 8000
                 conn.readTimeout = 16000
 
+                val partsArr = JSONArray().apply {
+                    if (!imageBase64Jpeg.isNullOrBlank()) {
+                        put(JSONObject().apply {
+                            put("inlineData", JSONObject().apply {
+                                put("mimeType", "image/jpeg")
+                                put("data", imageBase64Jpeg)
+                            })
+                        })
+                    }
+                    put(JSONObject().apply { put("text", prompt) })
+                }
                 val body = JSONObject().apply {
                     put("contents", JSONArray().apply {
                         put(JSONObject().apply {
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().apply { put("text", prompt) })
-                            })
+                            put("parts", partsArr)
                         })
                     })
                 }
