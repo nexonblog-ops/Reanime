@@ -43,6 +43,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -51,7 +52,9 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -66,23 +69,21 @@ private data class GeminiCallResult(
     val lastErrorSummary: String
 )
 
-private data class JimakuEntryItem(
-    val id: Int,
-    val name: String,
-    val englishName: String,
-    val japaneseName: String
+private data class AnissiaAnimeItem(
+    val animeNo: Int,
+    val subject: String
 )
 
-private data class JimakuFileItem(
-    val name: String,
+private data class CapturedTrackInfo(
     val url: String,
-    val isWebRelease: Boolean
+    val langHint: String,
+    val referer: String,
+    val capturedAt: Long
 )
 
 class MainActivity : AppCompatActivity() {
 
     private val baseUrl = "https://reanime.cz/"
-    private val jimakuBaseUrl = "https://jimaku.cc"
 
     private lateinit var rootLayout: FrameLayout
     private lateinit var webView: WebView
@@ -95,9 +96,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var autoCloseLabel: TextView
     private lateinit var autoCloseToggleBtn: Button
     private lateinit var apiKeyInput: EditText
-    private lateinit var jimakuApiKeyInput: EditText
-    private lateinit var queryInput: EditText
-    private lateinit var epInput: EditText
+    private lateinit var anissiaQueryInput: EditText
+    private lateinit var anissiaEpInput: EditText
 
     private lateinit var page1Layout: LinearLayout
     private lateinit var page2Layout: LinearLayout
@@ -123,12 +123,17 @@ class MainActivity : AppCompatActivity() {
     private var currentEpisodeNum: Int = 1
     private var translateJob: Job? = null
     private var isBusyWork: Boolean = false
+    private var webTrackFetchCallback: ((String) -> Unit)? = null
+    private var hideEmbeddedSubsEnabled: Boolean = false
 
     private var fallbackWallStartMs: Long = -1L
     private var fallbackCueStartMs: Long = 0L
 
+    private val capturedTracks = ConcurrentHashMap<String, CapturedTrackInfo>()
+
     @Volatile
     private var iframeVideoTimeMs: Long = -1L
+
     @Volatile
     private var lastVideoTimeUpdateElapsedMs: Long = 0L
 
@@ -209,6 +214,25 @@ class MainActivity : AppCompatActivity() {
         "기생수" to "Parasyte",
         "일곱 개의 대죄" to "Seven Deadly Sins",
         "여신" to "Goddess"
+    )
+
+    private val enToKoTitles = mapOf(
+        "reincarnated as a aristocrat" to "전생 귀족, 감정 스킬로 성공하다",
+        "reincarnated aristocrat" to "전생 귀족, 감정 스킬로 성공하다",
+        "appraisal skill" to "전생 귀족, 감정 스킬로 성공하다",
+        "the angel next door spoils me rotten" to "옆집 천사",
+        "hotel inhumans" to "호텔 인휴먼즈",
+        "that time i got reincarnated as a slime" to "전생했더니 슬라임이었던 건에 대하여",
+        "attack on titan" to "진격의 거인",
+        "naruto" to "나루토",
+        "one piece" to "원피스",
+        "black clover" to "블랙클로버",
+        "demon slayer" to "귀멸의 칼날",
+        "jujutsu kaisen" to "주술회전",
+        "frieren" to "장송의 프리렌",
+        "chainsaw man" to "체인소 맨",
+        "spy x family" to "스파이 패밀리",
+        "solo leveling" to "나 혼자만 레벨업"
     )
 
     private val geminiModelCandidates = listOf(
@@ -316,6 +340,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearSubtitlesForNewAnime(newTitle: String) {
         cues = emptyList()
+        hideEmbeddedSubsEnabled = false
         iframeVideoTimeMs = -1L
         lastVideoTimeUpdateElapsedMs = 0L
         fallbackWallStartMs = -1L
@@ -327,19 +352,19 @@ class MainActivity : AppCompatActivity() {
         if (::progressBar.isInitialized) {
             setTranslationProgress(0)
         }
-        if (::queryInput.isInitialized) {
-            queryInput.setText(cleanEnglishAnimeTitle(newTitle))
+        if (::anissiaQueryInput.isInitialized) {
+            anissiaQueryInput.setText(cleanEnglishAnimeTitle(newTitle))
         }
         refreshStatusLabel()
     }
 
     private fun syncSearchBoxWithCurrentAnime(forceReplace: Boolean) {
         val cleaned = cleanEnglishAnimeTitle(currentTitle)
-        if (cleaned.isNotBlank() && (forceReplace || queryInput.text.isNullOrBlank())) {
-            queryInput.setText(cleaned)
+        if (cleaned.isNotBlank() && (forceReplace || anissiaQueryInput.text.isNullOrBlank())) {
+            anissiaQueryInput.setText(cleaned)
         }
         if (currentEpisodeNum > 0) {
-            epInput.setText(currentEpisodeNum.toString())
+            anissiaEpInput.setText(currentEpisodeNum.toString())
         }
     }
 
@@ -389,14 +414,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun isValidSubtitleList(loadedCues: List<SubtitleCue>): Boolean {
         if (loadedCues.isEmpty()) return false
-        val validTimed = loadedCues.filter { it.endMs > it.startMs && it.text.isNotBlank() }
-        return validTimed.isNotEmpty()
+        return loadedCues.any { it.endMs > it.startMs && it.text.isNotBlank() }
     }
 
-    private fun applySubtitleCuesKeepSync(
+    private fun activateKoreanSubtitleOverlay(
         loadedCues: List<SubtitleCue>,
         labelPrefix: String,
-        explicitStartMs: Long? = null
+        hideEmbeddedAfterApply: Boolean = false
     ) {
         val cleaned = loadedCues
             .map { it.copy(text = sanitizeSubtitleText(it.text)) }
@@ -405,34 +429,48 @@ class MainActivity : AppCompatActivity() {
         if (cleaned.isEmpty()) return
 
         cues = cleaned
-        val startCandidate = explicitStartMs?.coerceAtLeast(0L) ?: getCurrentEffectiveVideoMs()
-        if (fallbackWallStartMs < 0L) {
-            resetFallbackClock(startCandidate)
+        val startCandidate = if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else cleaned.first().startMs
+        resetFallbackClock(startCandidate)
+        hideEmbeddedSubsEnabled = hideEmbeddedAfterApply
+        if (hideEmbeddedSubsEnabled) {
+            suppressEmbeddedSubtitlesInWebView()
         }
         applySubtitleMarginForState(isFullscreenMode)
         refreshStatusLabel()
-        statusTextView.text = "$labelPrefix (${cues.size}줄) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
+        statusTextView.text = "$labelPrefix (${cues.size}줄 적용됨) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
         renderCueForTime(startCandidate)
     }
 
-    /**
-     * 현재 재생/경과 시각에 맞춰 가장 가까운 대사 큐 기준점으로 싱크 오프셋을 보정합니다.
-     * 목표: 오프닝/릴리스 차이로 수 초 어긋난 싱크를 빠르게 +-2초 이내로 수렴.
-     */
-    private fun snapSyncToCurrentMoment() {
-        if (cues.isEmpty()) {
-            toast("먼저 자막을 불러온 뒤 대사가 들리는 시점에 눌러주세요.")
-            return
-        }
-        val currentVideoMs = getCurrentEffectiveVideoMs()
-        val nearestCue = cues.minByOrNull { abs(it.startMs - currentVideoMs) } ?: return
-        val deltaSec = ((nearestCue.startMs - currentVideoMs) / 1000.0)
-            .coerceIn(-120.0, 120.0)
-        syncOffsetSec = (deltaSec * 10.0).roundToInt() / 10.0
-        saveSettings()
-        refreshStatusLabel()
-        renderCueForTime(currentVideoMs)
-        toast("기준점 스냅 완료: 싱크 ${String.format("%+.1fs", syncOffsetSec)} (±2초 이내 확인)")
+    private fun suppressEmbeddedSubtitlesInWebView() {
+        if (!::webView.isInitialized) return
+        val js = """
+            (function() {
+                function hideInDoc(doc) {
+                    if (!doc) return;
+                    doc.querySelectorAll('video').forEach(v => {
+                        if (v.textTracks) {
+                            for (let i = 0; i < v.textTracks.length; i++) {
+                                v.textTracks[i].mode = 'disabled';
+                            }
+                        }
+                    });
+                    if (!doc.getElementById('reanime-hide-sub-style')) {
+                        const st = doc.createElement('style');
+                        st.id = 'reanime-hide-sub-style';
+                        st.textContent = `
+                            ::cue, ::cue-region { opacity: 0 !important; color: transparent !important; background: transparent !important; display: none !important; }
+                            .jw-captions, .vjs-text-track-display, .plyr__captions, .art-subtitle { opacity: 0 !important; visibility: hidden !important; }
+                        `;
+                        (doc.head || doc.documentElement)?.appendChild(st);
+                    }
+                    doc.querySelectorAll('iframe').forEach(f => {
+                        try { hideInDoc(f.contentDocument); } catch (e) {}
+                    });
+                }
+                hideInDoc(document);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun buildUi() {
@@ -510,7 +548,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         statusTextView = TextView(this).apply {
-            text = "대기 중 (reanime.cz + Jimaku)"
+            text = "대기 중 (reanime.cz)"
             setTextColor(Color.LTGRAY)
             textSize = 11f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -552,7 +590,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(2), 0, dp(6))
         }
-        tab1Btn = tabButton("1. 일어자막/번역") { selectPage(1) }
+        tab1Btn = tabButton("1. 자막/검색") { selectPage(1) }
         tab2Btn = tabButton("2. 싱크/화면") { selectPage(2) }
         tab3Btn = tabButton("3. API/자동닫힘") { selectPage(3) }
         tabBar.addView(tab1Btn)
@@ -568,26 +606,27 @@ class MainActivity : AppCompatActivity() {
             resetAutoCloseTimer()
             filePicker.launch(arrayOf("*/*"))
         })
-        row1.addView(weightedBtn("일어자막(Jimaku)") {
+        row1.addView(weightedBtn("애니시아 자동자막") {
             resetAutoCloseTimer()
             extractAnimeMetaFromPage(webView) {
-                val ep = epInput.text.toString().trim().toIntOrNull() ?: currentEpisodeNum
-                val q = queryInput.text.toString().trim().ifBlank { null }
-                fetchJapaneseSubtitleFromJimaku(q, ep, forceSelectionDialog = true)
+                val ep = anissiaEpInput.text.toString().trim().toIntOrNull() ?: currentEpisodeNum
+                val q = anissiaQueryInput.text.toString().trim().ifBlank { null }
+                fetchSubtitleFromAnissia(q, ep, forceSelectionDialog = true)
             }
         })
         page1Layout.addView(row1)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(weightedBtn("AI번역(원본싱크유지)") {
+        row2.addView(weightedBtn("AI번역(영/일/중→한)") {
             resetAutoCloseTimer()
-            startGeminiTranslationKeepingSync()
+            startVideoTrackTranslation()
         })
         row2.addView(weightedBtn("자막 끄기") {
             resetAutoCloseTimer()
             translateJob?.cancel()
             isBusyWork = false
             cues = emptyList()
+            hideEmbeddedSubsEnabled = false
             fallbackWallStartMs = -1L
             subtitleTextView.text = ""
             subtitleTextView.visibility = View.GONE
@@ -602,7 +641,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         val manualLabel = TextView(this).apply {
-            text = "일어 자막 검색 (작품명 + 회차)"
+            text = "애니시아 직접 검색 (한글/영문 제목 + 회차)"
             setTextColor(Color.parseColor("#93C5FD"))
             textSize = 10f
         }
@@ -613,7 +652,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(2), 0, 0)
         }
-        queryInput = EditText(this).apply {
+        anissiaQueryInput = EditText(this).apply {
             hint = "작품 제목 입력"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
@@ -622,7 +661,7 @@ class MainActivity : AppCompatActivity() {
                 marginEnd = dp(4)
             }
         }
-        epInput = EditText(this).apply {
+        anissiaEpInput = EditText(this).apply {
             hint = "화"
             setText("1")
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
@@ -634,7 +673,7 @@ class MainActivity : AppCompatActivity() {
                 marginEnd = dp(4)
             }
         }
-        val searchBtn = Button(this).apply {
+        val anissiaSearchBtn = Button(this).apply {
             text = "검색"
             textSize = 11f
             minimumWidth = 0
@@ -642,18 +681,18 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener {
                 resetAutoCloseTimer()
-                val q = queryInput.text.toString().trim()
-                val ep = epInput.text.toString().trim().toIntOrNull() ?: currentEpisodeNum
+                val q = anissiaQueryInput.text.toString().trim()
+                val ep = anissiaEpInput.text.toString().trim().toIntOrNull() ?: currentEpisodeNum
                 if (q.isBlank()) {
                     toast("검색할 애니메이션 제목을 입력해 주세요.")
                 } else {
-                    fetchJapaneseSubtitleFromJimaku(q, ep, forceSelectionDialog = true)
+                    fetchSubtitleFromAnissia(q, ep, forceSelectionDialog = true)
                 }
             }
         }
-        manualInputRow.addView(queryInput)
-        manualInputRow.addView(epInput)
-        manualInputRow.addView(searchBtn)
+        manualInputRow.addView(anissiaQueryInput)
+        manualInputRow.addView(anissiaEpInput)
+        manualInputRow.addView(anissiaSearchBtn)
         manualSearchBox.addView(manualInputRow)
         page1Layout.addView(manualSearchBox)
 
@@ -661,32 +700,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        val syncHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        syncHeaderRow.addView(resettableWeightLabel("싱크(초기화)") {
+        page2Layout.addView(resettableLabel("싱크 조절 (눌러서 초기화)") {
             syncOffsetSec = 0.0
             saveSettings()
             refreshStatusLabel()
             toast("싱크가 0.0s로 초기화되었습니다.")
         })
-        val snapSyncBtn = Button(this).apply {
-            text = "기준점 스냅(±2초내)"
-            textSize = 10f
-            minimumWidth = 0
-            minimumHeight = 0
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            setBackgroundColor(Color.parseColor("#1D4ED8"))
-            setTextColor(Color.WHITE)
-            setOnClickListener {
-                resetAutoCloseTimer()
-                snapSyncToCurrentMoment()
-            }
-        }
-        syncHeaderRow.addView(snapSyncBtn)
-        page2Layout.addView(syncHeaderRow)
-
         val syncRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         syncRow.addView(weightedMiniBtn("-1.0s") { adjustSync(-1.0) })
         syncRow.addView(weightedMiniBtn("-0.1s") { adjustSync(-0.1) })
@@ -734,7 +753,7 @@ class MainActivity : AppCompatActivity() {
             applySubtitleMarginForState(isFullscreenMode)
             saveSettings()
             refreshStatusLabel()
-            toast("자막 위치가 초기화되었습니다.")
+            toast("자막 위치가 영어 자막 위치로 초기화되었습니다.")
         })
         posLine.addView(weightedMiniBtn("위치(▲)") {
             if (isFullscreenMode) {
@@ -767,32 +786,19 @@ class MainActivity : AppCompatActivity() {
             setText(prefs.getString("gemini_api_key", ""))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
-            textSize = 11f
-        }
-        jimakuApiKeyInput = EditText(this).apply {
-            hint = "Jimaku API Key (jimaku.cc 프로필)"
-            setText(prefs.getString("jimaku_api_key", ""))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            textSize = 11f
+            textSize = 12f
         }
         val saveApiBtn = Button(this).apply {
             text = "API 키 저장"
             setOnClickListener {
                 resetAutoCloseTimer()
-                val gemKey = apiKeyInput.text.toString().trim()
-                val jimKey = jimakuApiKeyInput.text.toString().trim()
-                apiKeyInput.setText(gemKey)
-                jimakuApiKeyInput.setText(jimKey)
-                prefs.edit()
-                    .putString("gemini_api_key", gemKey)
-                    .putString("jimaku_api_key", jimKey)
-                    .apply()
-                toast("Gemini / Jimaku API 키가 저장되었습니다.")
+                val cleanedKey = apiKeyInput.text.toString().trim()
+                apiKeyInput.setText(cleanedKey)
+                prefs.edit().putString("gemini_api_key", cleanedKey).apply()
+                toast("Gemini API 키가 저장되었습니다.")
             }
         }
         page3Layout.addView(apiKeyInput)
-        page3Layout.addView(jimakuApiKeyInput)
         page3Layout.addView(saveApiBtn)
 
         autoCloseLabel = TextView(this).apply {
@@ -910,6 +916,17 @@ class MainActivity : AppCompatActivity() {
         setOnClickListener { onClick() }
     }
 
+    private fun resettableLabel(title: String, onReset: () -> Unit): TextView = TextView(this).apply {
+        text = title
+        setTextColor(Color.parseColor("#93C5FD"))
+        textSize = 11f
+        setPadding(0, dp(2), 0, dp(2))
+        setOnClickListener {
+            resetAutoCloseTimer()
+            onReset()
+        }
+    }
+
     private fun resettableWeightLabel(title: String, onReset: () -> Unit): TextView = TextView(this).apply {
         text = title
         setTextColor(Color.parseColor("#93C5FD"))
@@ -967,6 +984,27 @@ class MainActivity : AppCompatActivity() {
             "싱크 ${String.format("%+.1fs", syncOffsetSec)} | ${fontSizeSp.toInt()}sp | ${activePx}px | 자막 ${cues.size}줄"
     }
 
+    private fun detectTrackLanguageHint(urlOrLabel: String): String {
+        val lower = urlOrLabel.lowercase()
+        return when {
+            Regex("""(?:^|[^a-z])(en|eng|english)(?:[^a-z]|$)""").containsMatchIn(lower) -> "en"
+            Regex("""(?:^|[^a-z])(ja|jp|jpn|japanese)(?:[^a-z]|$)""").containsMatchIn(lower) -> "ja"
+            Regex("""(?:^|[^a-z])(zh|chi|zho|chs|cht|chinese)(?:[^a-z]|$)""").containsMatchIn(lower) -> "zh"
+            else -> "unknown"
+        }
+    }
+
+    private fun isAllowedTargetTrackLang(langHint: String): Boolean =
+        langHint == "en" || langHint == "ja" || langHint == "zh" || langHint == "unknown"
+
+    private fun trackLangPriority(langHint: String): Int = when (langHint) {
+        "en" -> 100
+        "ja" -> 70
+        "zh" -> 60
+        "unknown" -> 30
+        else -> -1
+    }
+
     inner class PlayerBridge {
         @JavascriptInterface
         fun onVideoTime(ms: Long) {
@@ -978,6 +1016,28 @@ class MainActivity : AppCompatActivity() {
                     resetFallbackClock(ms)
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun onSubtitleTrackFound(url: String, langLabel: String) {
+            if (url.startsWith("http")) {
+                val hint = detectTrackLanguageHint("$langLabel $url")
+                if (isAllowedTargetTrackLang(hint)) {
+                    capturedTracks[url] = CapturedTrackInfo(
+                        url = url,
+                        langHint = hint,
+                        referer = "",
+                        capturedAt = System.currentTimeMillis()
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun onWebTrackContentLoaded(content: String) {
+            val cb = webTrackFetchCallback
+            webTrackFetchCallback = null
+            cb?.invoke(content)
         }
 
         @JavascriptInterface
@@ -1110,6 +1170,7 @@ class MainActivity : AppCompatActivity() {
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                capturedTracks.clear()
                 iframeVideoTimeMs = -1L
                 lastVideoTimeUpdateElapsedMs = 0L
                 lastConvertedKoreanInput = ""
@@ -1127,6 +1188,9 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 injectAllFramesHook(view)
                 extractAnimeMetaFromPage(view)
+                if (hideEmbeddedSubsEnabled) {
+                    suppressEmbeddedSubtitlesInWebView()
+                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -1155,6 +1219,27 @@ class MainActivity : AppCompatActivity() {
                         "utf-8",
                         ByteArrayInputStream(ByteArray(0))
                     )
+                }
+                val lower = url.lowercase()
+                val looksLikeSub = lower.contains(".vtt") ||
+                    lower.contains(".srt") ||
+                    lower.contains(".ass") ||
+                    lower.contains(".smi") ||
+                    lower.contains("subtitle") ||
+                    lower.contains("caption") ||
+                    lower.contains("/sub/") ||
+                    lower.contains("tracks")
+                if (looksLikeSub && !lower.endsWith(".ts") && !lower.endsWith(".mp4")) {
+                    val hint = detectTrackLanguageHint(lower)
+                    if (isAllowedTargetTrackLang(hint)) {
+                        val ref = request.requestHeaders?.get("Referer").orEmpty()
+                        capturedTracks[url] = CapturedTrackInfo(
+                            url = url,
+                            langHint = hint,
+                            referer = ref,
+                            capturedAt = System.currentTimeMillis()
+                        )
+                    }
                 }
                 return super.shouldInterceptRequest(view, request)
             }
@@ -1187,6 +1272,9 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 setSystemBarsVisible(false)
                 applyToggleButtonStyle(fullscreen = true)
+                if (hideEmbeddedSubsEnabled) {
+                    suppressEmbeddedSubtitlesInWebView()
+                }
             }
 
             override fun onHideCustomView() {
@@ -1202,6 +1290,9 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.postDelayed({
                     applySubtitleMarginForState(false)
                     injectAllFramesHook(webView)
+                    if (hideEmbeddedSubsEnabled) {
+                        suppressEmbeddedSubtitlesInWebView()
+                    }
                 }, 200L)
             }
         }
@@ -1268,6 +1359,12 @@ class MainActivity : AppCompatActivity() {
                     if (activeVideo && window.ReAnimeBridge) {
                         window.ReAnimeBridge.onVideoTime(Math.round((activeVideo.currentTime || 0) * 1000));
                     }
+                    doc.querySelectorAll('track').forEach(t => {
+                        if (t.src && window.ReAnimeBridge) {
+                            const lbl = (t.srclang || '') + ' ' + (t.label || '');
+                            window.ReAnimeBridge.onSubtitleTrackFound(t.src, lbl);
+                        }
+                    });
                     doc.querySelectorAll('iframe').forEach(f => {
                         try { scanDoc(f.contentDocument); } catch (e) {}
                     });
@@ -1335,8 +1432,8 @@ class MainActivity : AppCompatActivity() {
                     else -> currentEpisodeNum.coerceAtLeast(1)
                 }
                 currentEpisodeNum = resolvedEp
-                if (::epInput.isInitialized) {
-                    epInput.setText(currentEpisodeNum.toString())
+                if (::anissiaEpInput.isInitialized) {
+                    anissiaEpInput.setText(currentEpisodeNum.toString())
                 }
             } catch (_: Exception) {
             } finally {
@@ -1379,10 +1476,10 @@ class MainActivity : AppCompatActivity() {
                 val parsed = parseAnySubtitleStream(name, inputStream)
                 withContext(Dispatchers.Main) {
                     if (isValidSubtitleList(parsed)) {
-                        applySubtitleCuesKeepSync(parsed, "로컬 자막")
+                        activateKoreanSubtitleOverlay(parsed, "로컬 자막", hideEmbeddedAfterApply = false)
                         toast("자막 ${cues.size}줄 불러옴")
                     } else {
-                        toast("올바른 자막 내용을 찾을 수 없습니다.")
+                        toast("자막 내용을 읽을 수 없습니다.")
                     }
                 }
             } catch (e: Exception) {
@@ -1546,270 +1643,305 @@ class MainActivity : AppCompatActivity() {
             .trim()
     }
 
-    private fun searchJimakuEntries(query: String, jimakuKey: String): List<JimakuEntryItem> {
+    private fun rankAnissiaCandidates(items: List<AnissiaAnimeItem>, keyword: String): List<AnissiaAnimeItem> {
+        val tokens = keyword.split(Regex("""\s+""")).map { it.trim() }.filter { it.length >= 2 }
+        return items.sortedByDescending { item ->
+            var score = 0
+            if (item.subject.contains(keyword, ignoreCase = true)) score += 100
+            for (tk in tokens) {
+                if (item.subject.contains(tk, ignoreCase = true)) score += 25
+            }
+            score
+        }
+    }
+
+    private fun searchAnissiaCandidates(query: String): List<AnissiaAnimeItem> {
         if (query.isBlank()) return emptyList()
         return try {
             val encoded = URLEncoder.encode(query, "UTF-8")
-            val url = URL("$jimakuBaseUrl/api/entries/search?query=$encoded")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.setRequestProperty("User-Agent", "ReAnimeAndroid/1.0")
-            if (jimakuKey.isNotBlank()) {
-                conn.setRequestProperty("Authorization", jimakuKey)
-            }
-            conn.connectTimeout = 6000
-            conn.readTimeout = 7000
+            val listUrl = URL("https://api.anissia.net/anime/list/0?q=$encoded")
+            val conn = listUrl.openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
             val body = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
             conn.disconnect()
             if (body.isBlank()) return emptyList()
 
-            val arr = if (body.trimStart().startsWith("[")) {
-                JSONArray(body)
-            } else {
-                JSONObject(body).optJSONArray("data") ?: JSONArray()
-            }
-            val out = mutableListOf<JimakuEntryItem>()
+            val arr = JSONObject(body).optJSONObject("data")?.optJSONArray("content") ?: return emptyList()
+            val out = mutableListOf<AnissiaAnimeItem>()
             for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optInt("id", -1)
-                val name = obj.optString("name").trim()
-                val enName = obj.optString("english_name").trim()
-                val jpName = obj.optString("japanese_name").trim()
-                val display = name.ifBlank { enName.ifBlank { jpName } }
-                if (id > 0 && display.isNotEmpty()) {
-                    out.add(JimakuEntryItem(id, display, enName, jpName))
+                val obj = arr.getJSONObject(i)
+                val no = obj.optInt("animeNo", -1)
+                val subj = obj.optString("subject").trim()
+                if (no > 0 && subj.isNotEmpty()) {
+                    out.add(AnissiaAnimeItem(no, subj))
                 }
             }
-            val tokens = query.split(Regex("""\s+""")).filter { it.length >= 2 }
-            out.sortedByDescending { item ->
-                var score = 0
-                val hay = "${item.name} ${item.englishName} ${item.japaneseName}"
-                if (hay.contains(query, ignoreCase = true)) score += 100
-                for (tk in tokens) {
-                    if (hay.contains(tk, ignoreCase = true)) score += 20
-                }
-                score
-            }
+            rankAnissiaCandidates(out, query)
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    private fun fetchJimakuFilesForEntry(
-        entryId: Int,
-        targetEpisode: Int,
-        jimakuKey: String
-    ): List<JimakuFileItem> {
-        return try {
-            val epParam = if (targetEpisode > 0) "?episode=$targetEpisode" else ""
-            val url = URL("$jimakuBaseUrl/api/entries/$entryId/files$epParam")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.setRequestProperty("User-Agent", "ReAnimeAndroid/1.0")
-            if (jimakuKey.isNotBlank()) {
-                conn.setRequestProperty("Authorization", jimakuKey)
-            }
-            conn.connectTimeout = 6000
-            conn.readTimeout = 7000
-            val body = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
-            conn.disconnect()
-            if (body.isBlank()) return emptyList()
-
-            val arr = if (body.trimStart().startsWith("[")) {
-                JSONArray(body)
-            } else {
-                JSONObject(body).optJSONArray("files") ?: JSONObject(body).optJSONArray("data") ?: JSONArray()
-            }
-            val out = mutableListOf<JimakuFileItem>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val fname = obj.optString("name").trim()
-                val rawUrl = obj.optString("url").trim()
-                val fullUrl = when {
-                    rawUrl.startsWith("http") -> rawUrl
-                    rawUrl.startsWith("/") -> "$jimakuBaseUrl$rawUrl"
-                    else -> ""
-                }
-                if (fname.isNotEmpty() && fullUrl.isNotEmpty()) {
-                    val isWeb = fname.contains("web", ignoreCase = true) || fname.contains("crunchy", ignoreCase = true)
-                    out.add(JimakuFileItem(fname, fullUrl, isWeb))
-                }
-            }
-            // 스트리밍 영상과 싱크가 맞을 확률이 높은 WEB 자막 우선 정렬
-            out.sortedByDescending { if (it.isWebRelease) 1 else 0 }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun fetchJapaneseSubtitleFromJimaku(
+    private fun fetchSubtitleFromAnissia(
         manualQuery: String?,
         targetEpisode: Int,
         forceSelectionDialog: Boolean = false
     ) {
-        val jimakuKey = prefs.getString("jimaku_api_key", "").orEmpty().trim()
-        val searchTitle = if (!manualQuery.isNullOrBlank()) {
-            manualQuery.trim()
-        } else {
-            cleanEnglishAnimeTitle(currentTitle).ifBlank {
-                guessTitleFromUrl(webView.url).orEmpty()
-            }
-        }
-
-        if (searchTitle.isBlank()) {
-            toast("작품 제목이 없습니다. 검색란에 제목을 입력해 주세요.")
-            return
-        }
-
-        if (jimakuKey.isBlank()) {
-            openJimakuWebPopup("$jimakuBaseUrl/?q=${URLEncoder.encode(searchTitle, "UTF-8")}", "$searchTitle ${targetEpisode}화")
-            return
-        }
-
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
         ioScope.launch {
             try {
-                withContext(Dispatchers.Main) {
-                    queryInput.setText(searchTitle)
-                    epInput.setText(targetEpisode.toString())
-                    statusTextView.text = "Jimaku 일어자막 검색($searchTitle / ${targetEpisode}화)..."
+                val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
+                val sourceTitle = if (!manualQuery.isNullOrBlank()) {
+                    manualQuery.trim()
+                } else {
+                    cleanEnglishAnimeTitle(currentTitle).ifBlank {
+                        guessTitleFromUrl(webView.url).orEmpty()
+                    }
                 }
 
-                val entries = searchJimakuEntries(searchTitle, jimakuKey)
-                if (entries.isEmpty()) {
+                if (sourceTitle.isBlank()) {
                     withContext(Dispatchers.Main) {
                         isBusyWork = false
                         resetAutoCloseTimer()
-                        openJimakuWebPopup("$jimakuBaseUrl/?q=${URLEncoder.encode(searchTitle, "UTF-8")}", "$searchTitle ${targetEpisode}화")
+                        toast("현재 페이지에 작품 제목이 없습니다. 직접 검색란에 제목을 입력해 주세요.")
                     }
                     return@launch
                 }
 
-                val chosenEntry = if (forceSelectionDialog && entries.size > 1) {
+                val korKeyword = if (containsKorean(sourceTitle)) sourceTitle
+                else convertEnglishTitleToKoreanFast(apiKey, sourceTitle)
+
+                withContext(Dispatchers.Main) {
+                    anissiaQueryInput.setText(korKeyword)
+                    anissiaEpInput.setText(targetEpisode.toString())
+                    statusTextView.text = "애니시아 검색($korKeyword / ${targetEpisode}화)..."
+                }
+
+                val candidates = searchAnissiaCandidates(korKeyword)
+                if (candidates.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         isBusyWork = false
-                        val labels = entries.take(10).map {
-                            val sub = it.japaneseName.ifBlank { it.englishName }
-                            if (sub.isNotBlank()) "${it.name} ($sub)" else it.name
-                        }.toTypedArray()
+                        resetAutoCloseTimer()
+                        openPopupSubtitleExtractor(
+                            "https://anissia.net/",
+                            "$korKeyword (${targetEpisode}화)"
+                        )
+                    }
+                    return@launch
+                }
+
+                if (forceSelectionDialog) {
+                    withContext(Dispatchers.Main) {
+                        isBusyWork = false
+                        val labels = candidates.take(10).map { "${it.subject} (#${it.animeNo})" }.toTypedArray()
                         AlertDialog.Builder(this@MainActivity)
-                            .setTitle("Jimaku 작품 선택 (${targetEpisode}화)")
+                            .setTitle("애니시아 작품 선택 (${targetEpisode}화)")
                             .setItems(labels) { _, which ->
-                                downloadAndApplyJimakuFile(entries[which], targetEpisode, jimakuKey)
+                                val chosen = candidates[which]
+                                downloadAnissiaCaptionByAnimeNo(chosen.animeNo, chosen.subject, targetEpisode)
                             }
                             .setOnCancelListener { resetAutoCloseTimer() }
                             .setNegativeButton("취소") { _, _ -> resetAutoCloseTimer() }
                             .show()
                     }
                     return@launch
-                } else {
-                    entries.first()
                 }
 
-                downloadAndApplyJimakuFile(chosenEntry, targetEpisode, jimakuKey)
+                val picked = candidates.first()
+                downloadAnissiaCaptionByAnimeNo(picked.animeNo, picked.subject, targetEpisode)
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     isBusyWork = false
                     resetAutoCloseTimer()
-                    toast("Jimaku 조회 오류: ${e.message}")
+                    toast("애니시아 조회 오류: ${e.message}")
                 }
             }
         }
     }
 
-    private fun downloadAndApplyJimakuFile(
-        entry: JimakuEntryItem,
-        targetEpisode: Int,
-        jimakuKey: String
-    ) {
+    private fun downloadAnissiaCaptionByAnimeNo(animeNo: Int, matchedSubject: String, targetEpisode: Int) {
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
         ioScope.launch {
             try {
-                val files = fetchJimakuFilesForEntry(entry.id, targetEpisode, jimakuKey)
-                if (files.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        isBusyWork = false
-                        resetAutoCloseTimer()
-                        openJimakuWebPopup("$jimakuBaseUrl/entry/${entry.id}", "${entry.name} ${targetEpisode}화")
+                val capUrl = URL("https://api.anissia.net/anime/caption/animeNo/$animeNo")
+                val capConn = capUrl.openConnection() as HttpURLConnection
+                capConn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                capConn.connectTimeout = 5000
+                capConn.readTimeout = 5000
+                val capJson = JSONObject(capConn.inputStream.bufferedReader().readText())
+                capConn.disconnect()
+
+                val captions = capJson.optJSONArray("data") ?: JSONArray()
+                val candidateUrls = mutableListOf<String>()
+                for (i in 0 until captions.length()) {
+                    val item = captions.getJSONObject(i)
+                    val epRaw = item.optString("episode", "")
+                    val epNum = Regex("""\d+""").find(epRaw)?.value?.toIntOrNull()
+                    val website = item.optString("website", "").trim()
+                    if (website.startsWith("http") && epNum == targetEpisode) {
+                        candidateUrls.add(website)
                     }
-                    return@launch
+                }
+                if (candidateUrls.isEmpty()) {
+                    for (i in 0 until captions.length()) {
+                        val website = captions.getJSONObject(i).optString("website", "").trim()
+                        if (website.startsWith("http")) candidateUrls.add(website)
+                    }
                 }
 
-                val applyFile: (JimakuFileItem) -> Unit = { fileItem ->
-                    ioScope.launch {
-                        val parsed = downloadSubtitleBytesFromUrl(fileItem.url, jimakuKey)
+                for (urlCandidate in candidateUrls) {
+                    val parsed = fetchAndExtractSubtitleFromUrl(urlCandidate)
+                    if (isValidSubtitleList(parsed)) {
                         withContext(Dispatchers.Main) {
                             isBusyWork = false
-                            if (isValidSubtitleList(parsed)) {
-                                applySubtitleCuesKeepSync(parsed, "일어자막(${fileItem.name})")
-                                toast("일어자막 적용 완료 (${cues.size}줄)")
-                            } else {
-                                toast("선택한 자막 파일을 파싱할 수 없습니다.")
-                            }
+                            activateKoreanSubtitleOverlay(parsed, "애니시아: $matchedSubject ${targetEpisode}화", hideEmbeddedAfterApply = false)
+                            toast("애니시아 자막 적용 완료: $matchedSubject ${targetEpisode}화 (${cues.size}줄)")
                             resetAutoCloseTimer()
                         }
+                        return@launch
                     }
                 }
 
-                if (files.size == 1) {
-                    applyFile(files.first())
-                } else {
-                    withContext(Dispatchers.Main) {
-                        isBusyWork = false
-                        val labels = files.take(12).map {
-                            val tag = if (it.isWebRelease) "[WEB추천] " else ""
-                            "$tag${it.name}"
-                        }.toTypedArray()
-                        AlertDialog.Builder(this@MainActivity)
-                            .setTitle("자막 파일 선택 (${targetEpisode}화)")
-                            .setItems(labels) { _, which -> applyFile(files[which]) }
-                            .setOnCancelListener { resetAutoCloseTimer() }
-                            .setNegativeButton("취소") { _, _ -> resetAutoCloseTimer() }
-                            .show()
-                    }
+                withContext(Dispatchers.Main) {
+                    isBusyWork = false
+                    val popupTarget = candidateUrls.firstOrNull() ?: "https://anissia.net/"
+                    openPopupSubtitleExtractor(popupTarget, "$matchedSubject (${targetEpisode}화)")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     isBusyWork = false
                     resetAutoCloseTimer()
-                    toast("Jimaku 자막 다운로드 오류: ${e.message}")
+                    toast("애니시아 자막 다운로드 오류: ${e.message}")
                 }
             }
         }
     }
 
-    private fun downloadSubtitleBytesFromUrl(targetUrl: String, jimakuKey: String = ""): List<SubtitleCue> {
+    private fun fetchAndExtractSubtitleFromUrl(targetUrl: String, refererUrl: String? = null): List<SubtitleCue> {
         if (targetUrl.isBlank() || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
             return emptyList()
         }
         return try {
             val conn = URL(targetUrl).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = true
-            conn.setRequestProperty("User-Agent", "ReAnimeAndroid/1.0")
-            if (jimakuKey.isNotBlank() && targetUrl.contains("jimaku.cc", ignoreCase = true)) {
-                conn.setRequestProperty("Authorization", jimakuKey)
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (!refererUrl.isNullOrBlank() && (refererUrl.startsWith("http://") || refererUrl.startsWith("https://"))) {
+                conn.setRequestProperty("Referer", refererUrl)
             }
             conn.connectTimeout = 7000
             conn.readTimeout = 8000
             val bytes = conn.inputStream.use { it.readBytes() }
             conn.disconnect()
-            parseAnySubtitleStream(targetUrl.lowercase(), ByteArrayInputStream(bytes))
+
+            val directParsed = parseAnySubtitleStream(targetUrl.lowercase(), ByteArrayInputStream(bytes))
+            if (isValidSubtitleList(directParsed)) return directParsed
+
+            val rawText = decodeSubtitleBytes(bytes)
+            val linkRegex = Regex("""https?://[^\s"'<>]+\.(?:ass|srt|smi|zip)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
+            val allLinks = linkRegex.findAll(rawText).map { it.value }.distinct().toList()
+            for (subLink in allLinks) {
+                val subConn = URL(subLink).openConnection() as HttpURLConnection
+                subConn.instanceFollowRedirects = true
+                subConn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                subConn.setRequestProperty("Referer", targetUrl)
+                subConn.connectTimeout = 7000
+                subConn.readTimeout = 8000
+                val subBytes = subConn.inputStream.use { it.readBytes() }
+                subConn.disconnect()
+                val parsed = parseAnySubtitleStream(subLink.lowercase(), ByteArrayInputStream(subBytes))
+                if (isValidSubtitleList(parsed)) return parsed
+            }
+            emptyList()
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    private fun openJimakuWebPopup(url: String, titleLabel: String) {
+    private fun openPopupSubtitleExtractor(url: String, subject: String) {
+        var appliedInPopup = false
+        var popupDialog: AlertDialog? = null
+
+        val onSubtitleApplied: (List<SubtitleCue>) -> Unit = { parsed ->
+            if (isValidSubtitleList(parsed) && !appliedInPopup) {
+                appliedInPopup = true
+                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject", hideEmbeddedAfterApply = false)
+                toast("송출자막 즉시 적용 (${parsed.size}줄)")
+                popupDialog?.dismiss()
+                resetAutoCloseTimer()
+            }
+        }
+
         val popupWebView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+
             setDownloadListener { downloadUrl, _, _, _, _ ->
+                if (appliedInPopup) return@setDownloadListener
+                val currentReferer = this@apply.url
                 ioScope.launch {
-                    val parsed = downloadSubtitleBytesFromUrl(downloadUrl)
-                    if (isValidSubtitleList(parsed)) {
-                        withContext(Dispatchers.Main) {
-                            applySubtitleCuesKeepSync(parsed, "Jimaku자막")
-                            toast("일어자막 적용 완료 (${cues.size}줄)")
+                    try {
+                        val parsed = fetchAndExtractSubtitleFromUrl(downloadUrl, currentReferer)
+                        if (isValidSubtitleList(parsed)) {
+                            withContext(Dispatchers.Main) { onSubtitleApplied(parsed) }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                    val reqUrl = request?.url?.toString().orEmpty()
+                    val lower = reqUrl.lowercase()
+                    if (lower.endsWith(".zip") || lower.endsWith(".ass") || lower.endsWith(".srt") || lower.endsWith(".smi")) {
+                        val ref = view?.url
+                        ioScope.launch {
+                            try {
+                                val parsed = fetchAndExtractSubtitleFromUrl(reqUrl, ref)
+                                if (isValidSubtitleList(parsed)) {
+                                    withContext(Dispatchers.Main) { onSubtitleApplied(parsed) }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                        return true
+                    }
+                    return false
+                }
+
+                override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                    super.onPageFinished(view, loadedUrl)
+                    if (appliedInPopup) return
+                    view?.evaluateJavascript(
+                        """
+                        (function() {
+                            const links = Array.from(document.querySelectorAll('a[href], button[data-href], [data-url]')).map(el => el.href || el.getAttribute('data-href') || el.getAttribute('data-url') || '');
+                            const subLink = links.find(h => /\.(ass|srt|smi|zip)(\?|$)/i.test(h));
+                            return JSON.stringify({ subLink: subLink || '' });
+                        })();
+                        """.trimIndent()
+                    ) { jsonStr ->
+                        try {
+                            val cleaned = jsonStr?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\") ?: return@evaluateJavascript
+                            val obj = JSONObject(cleaned)
+                            val foundSub = obj.optString("subLink")
+                            if (foundSub.startsWith("http") && !appliedInPopup) {
+                                ioScope.launch {
+                                    try {
+                                        val parsed = fetchAndExtractSubtitleFromUrl(foundSub, loadedUrl)
+                                        if (isValidSubtitleList(parsed)) {
+                                            withContext(Dispatchers.Main) { onSubtitleApplied(parsed) }
+                                        }
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
                         }
                     }
                 }
@@ -1817,104 +1949,310 @@ class MainActivity : AppCompatActivity() {
             loadUrl(url)
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Jimaku 자막 ($titleLabel)")
+        popupDialog = AlertDialog.Builder(this)
+            .setTitle("자막 제작자 사이트 ($subject)")
             .setView(popupWebView)
             .setOnDismissListener { resetAutoCloseTimer() }
             .setPositiveButton("닫기") { _, _ -> resetAutoCloseTimer() }
             .show()
     }
 
+    private fun convertEnglishTitleToKoreanFast(apiKey: String, engTitle: String): String {
+        val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
+        val lower = cleanedEng.lowercase()
+
+        enToKoTitles.entries.firstOrNull { lower.contains(it.key) }?.let { return it.value }
+        koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let { return it.key }
+
+        if (apiKey.isNotBlank()) {
+            val res = callGeminiWithFallback(
+                apiKey,
+                geminiModelCandidates,
+                "다음 애니메이션 영문 제목의 핵심 한국어 제목 1~3단어만 출력하세요(설명/따옴표 금지): $cleanedEng"
+            )
+            val gemTitle = res.text?.lines()?.firstOrNull()?.replace(Regex("""["'()\[\]]"""), "")?.trim()
+            if (isReasonableShortTranslation(gemTitle)) return gemTitle!!
+        }
+
+        val freeKo = freeTranslateText(cleanedEng, fromLang = "en", toLang = "ko")
+            ?.replace(Regex("""["'()\[\]]"""), "")
+            ?.trim()
+        if (isReasonableShortTranslation(freeKo)) return freeKo!!
+
+        return cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
+    }
+
     /**
-     * 현재 불러온 자막 큐(일어/원문)의 startMs와 endMs 타임코드를 그대로 유지하면서
-     * 대사(text)만 Gemini로 한국어 번역합니다.
+     * 동영상 자체에 들어있는 영어(1순위), 일어/중국어(2순위) 자막 트랙을 추출해
+     * 원본 타임코드(startMs~endMs)를 그대로 유지한 채 Gemini로 한국어 번역합니다.
      */
-    private fun startGeminiTranslationKeepingSync() {
+    private fun startVideoTrackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
-            toast("3. API/자동닫힘 탭에서 먼저 Gemini API 키를 저장해 주세요.")
-            return
-        }
-        if (cues.isEmpty()) {
-            toast("먼저 일어자막이나 로컬 자막 파일을 불러와 주세요.")
+            toast("3. API/자동닫힘 탭에서 먼저 Gemini API 키를 입력하고 저장해 주세요.")
             return
         }
 
         translateJob?.cancel()
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
-        setTranslationProgress(5)
+        setTranslationProgress(10)
 
-        val sourceSnapshot = cues.toList()
         translateJob = ioScope.launch {
             try {
-                val translatedAll = mutableListOf<SubtitleCue>()
-                val chunkSize = 35
-                val total = sourceSnapshot.size
-                var idxCursor = 0
-
-                while (idxCursor < total) {
-                    val chunk = sourceSnapshot.subList(idxCursor, (idxCursor + chunkSize).coerceAtMost(total))
-                    val payload = chunk.mapIndexed { i, cue ->
-                        "${i + 1}|${cue.text.replace("\n", " / ")}"
-                    }.joinToString("\n")
-
-                    val prompt = """
-                        다음 애니메이션 자막 줄들을 자연스러운 한국어로 번역해 주세요.
-                        - 일본어 인명은 반드시 '성 + 이름' 순서로 표기하세요.
-                        - 각 줄의 번호(1|...)와 줄 개수를 정확히 유지하고 한국어 대사만 출력하세요.
-                        - 설명이나 부가 문장은 쓰지 마세요.
-
-                        $payload
-                    """.trimIndent()
-
-                    val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
-                    val outText = callRes.text
-                    if (!outText.isNullOrBlank()) {
-                        val parsedLines = outText.lines()
-                            .map { it.trim().removePrefix("```").removeSuffix("```").trim() }
-                            .filter { it.isNotEmpty() }
-
-                        chunk.forEachIndexed { localIdx, origCue ->
-                            val rawLine = parsedLines.getOrNull(localIdx)
-                                ?.replace(Regex("""^\s*\d+\s*\|\s*"""), "")
-                                ?.trim()
-                                .orEmpty()
-                            val cleanKo = sanitizeSubtitleText(rawLine)
-                            // 원본 startMs와 endMs 타임코드는 그대로 보존
-                            translatedAll.add(
-                                origCue.copy(text = if (cleanKo.isNotEmpty()) cleanKo else origCue.text)
-                            )
-                        }
-                    } else {
-                        for (origCue in chunk) {
-                            val fallbackKo = freeTranslateText(origCue.text, fromLang = "ja", toLang = "ko")
-                                ?: freeTranslateText(origCue.text, fromLang = "en", toLang = "ko")
-                            translatedAll.add(
-                                origCue.copy(text = sanitizeSubtitleText(fallbackKo ?: origCue.text))
-                            )
-                        }
-                    }
-
-                    idxCursor += chunk.size
-                    val pct = ((idxCursor.toFloat() / total) * 100f).toInt().coerceIn(5, 100)
-                    withContext(Dispatchers.Main) {
-                        setTranslationProgress(pct)
-                        statusTextView.text = "AI번역(원본싱크유지) $pct% (${translatedAll.size}/$total)"
-                    }
-                }
-
                 withContext(Dispatchers.Main) {
-                    setTranslationProgress(100)
-                    applySubtitleCuesKeepSync(translatedAll, "AI번역(원본싱크)")
-                    toast("AI번역 완료: 원본 타임코드 유지 (${cues.size}줄)")
+                    statusTextView.text = "동영상 영어/일어/중국어 자막 트랙 탐색 중..."
                 }
+
+                // 1순위: English -> Japanese -> Chinese 순으로 가로챈 트랙 URL 정렬
+                val sortedTracks = capturedTracks.values
+                    .filter { isAllowedTargetTrackLang(it.langHint) }
+                    .sortedWith(
+                        compareByDescending<CapturedTrackInfo> { trackLangPriority(it.langHint) }
+                            .thenByDescending { it.capturedAt }
+                    )
+
+                var extractedCues: List<SubtitleCue> = emptyList()
+                var detectedLangLabel = "영/일/중"
+
+                for (track in sortedTracks) {
+                    var rawSubText = fetchTrackViaWebView(track.url)
+                    if (rawSubText.isBlank()) {
+                        rawSubText = fetchTrackViaHttp(track.url, track.referer)
+                    }
+                    if (rawSubText.isNotBlank()) {
+                        val parsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
+                            parseAss(rawSubText)
+                        } else {
+                            parseSrtOrVtt(rawSubText)
+                        }
+                        if (isValidSubtitleList(parsed)) {
+                            extractedCues = parsed
+                            detectedLangLabel = when (track.langHint) {
+                                "en" -> "영어"
+                                "ja" -> "일어"
+                                "zh" -> "중국어"
+                                else -> "자막트랙"
+                            }
+                            break
+                        }
+                    }
+                }
+
+                // 2순위: 브라우저 <video>.textTracks 내 활성/비활성 cues 직접 추출 (영어 우선)
+                if (extractedCues.isEmpty()) {
+                    val domTrackRaw = extractCuesFromVideoTextTracks()
+                    if (domTrackRaw.isNotBlank()) {
+                        val parsed = parseSrtOrVtt(domTrackRaw)
+                        if (isValidSubtitleList(parsed)) {
+                            extractedCues = parsed
+                        }
+                    }
+                }
+
+                // 3순위: 이미 화면에 불러온 자막 큐가 있다면 그것을 번역 대상으로 활용
+                if (extractedCues.isEmpty() && cues.isNotEmpty()) {
+                    extractedCues = cues.toList()
+                }
+
+                if (extractedCues.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        setTranslationProgress(0)
+                        statusTextView.text = "추출 가능한 자막 트랙 없음 (영상 내 고정 자막일 수 있음)"
+                        toast("동영상에서 추출 가능한 영/일/중 자막 트랙을 찾지 못했습니다.")
+                    }
+                    return@launch
+                }
+
+                translateCuesWithGeminiKeepingTiming(apiKey, extractedCues, detectedLangLabel)
             } finally {
                 withContext(Dispatchers.Main) {
                     isBusyWork = false
                     resetAutoCloseTimer()
                 }
             }
+        }
+    }
+
+    private suspend fun fetchTrackViaWebView(targetUrl: String): String =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                webTrackFetchCallback = { result ->
+                    if (cont.isActive) cont.resume(result)
+                }
+                val safeUrl = JSONObject.quote(targetUrl)
+                val js = """
+                    (async function() {
+                        const u = $safeUrl;
+                        async function tryFetch(url) {
+                            try {
+                                const r = await fetch(url, { credentials: 'include' });
+                                if (r.ok) return await r.text();
+                            } catch (e) {}
+                            return '';
+                        }
+                        let txt = await tryFetch(u);
+                        if (!txt) {
+                            const iframes = Array.from(document.querySelectorAll('iframe'));
+                            for (const f of iframes) {
+                                try {
+                                    if (f.contentWindow && f.contentWindow.fetch) {
+                                        const r = await f.contentWindow.fetch(u);
+                                        if (r.ok) { txt = await r.text(); break; }
+                                    }
+                                } catch (e) {}
+                            }
+                        }
+                        if (window.ReAnimeBridge) {
+                            window.ReAnimeBridge.onWebTrackContentLoaded(txt || '');
+                        }
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(js, null)
+            }
+        }
+
+    private fun fetchTrackViaHttp(targetUrl: String, refererHeader: String): String {
+        return try {
+            val conn = URL(targetUrl).openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (refererHeader.startsWith("http")) {
+                conn.setRequestProperty("Referer", refererHeader)
+            }
+            conn.connectTimeout = 5000
+            conn.readTimeout = 7000
+            val text = if (conn.responseCode == 200) {
+                conn.inputStream.bufferedReader().readText()
+            } else {
+                ""
+            }
+            conn.disconnect()
+            text
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private suspend fun extractCuesFromVideoTextTracks(): String =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val js = """
+                    (function() {
+                        const out = [];
+                        function langScore(tr) {
+                            const s = ((tr.language || '') + ' ' + (tr.label || '')).toLowerCase();
+                            if (/\b(en|eng|english)\b/.test(s)) return 100;
+                            if (/\b(ja|jp|jpn|japanese)\b/.test(s)) return 70;
+                            if (/\b(zh|chi|zho|chs|cht|chinese)\b/.test(s)) return 60;
+                            return 20;
+                        }
+                        function collectFromDoc(doc) {
+                            if (!doc) return;
+                            doc.querySelectorAll('video').forEach(v => {
+                                if (!v.textTracks || v.textTracks.length === 0) return;
+                                const tracks = Array.from(v.textTracks).sort((a, b) => langScore(b) - langScore(a));
+                                for (const tr of tracks) {
+                                    if (tr.mode === 'disabled') tr.mode = 'hidden';
+                                    if (tr.cues && tr.cues.length > 0) {
+                                        for (let j = 0; j < tr.cues.length; j++) {
+                                            const c = tr.cues[j];
+                                            const s = Math.max(0, Math.round((c.startTime || 0) * 1000));
+                                            const e = Math.max(s + 400, Math.round((c.endTime || 0) * 1000));
+                                            const fmt = ms => {
+                                                const h = String(Math.floor(ms / 3600000)).padStart(2, '0');
+                                                const m = String(Math.floor((ms % 3600000) / 60000)).padStart(2, '0');
+                                                const sec = String(Math.floor((ms % 60000) / 1000)).padStart(2, '0');
+                                                const milli = String(ms % 1000).padStart(3, '0');
+                                                return h + ':' + m + ':' + sec + ',' + milli;
+                                            };
+                                            out.push(fmt(s) + ' --> ' + fmt(e) + '\n' + (c.text || '').trim());
+                                        }
+                                        return;
+                                    }
+                                }
+                            });
+                            doc.querySelectorAll('iframe').forEach(f => {
+                                try { collectFromDoc(f.contentDocument); } catch (e) {}
+                            });
+                        }
+                        collectFromDoc(document);
+                        return out.join('\n\n');
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(js) { raw ->
+                    val cleaned = raw?.trim('"')
+                        ?.replace("\\n", "\n")
+                        ?.replace("\\\"", "\"")
+                        ?.replace("\\\\", "\\")
+                        .orEmpty()
+                    if (cont.isActive) cont.resume(cleaned)
+                }
+            }
+        }
+
+    private suspend fun translateCuesWithGeminiKeepingTiming(
+        apiKey: String,
+        sourceCues: List<SubtitleCue>,
+        sourceLangLabel: String
+    ) {
+        val translatedAll = mutableListOf<SubtitleCue>()
+        val chunkSize = 35
+        val total = sourceCues.size
+
+        var i = 0
+        while (i < total) {
+            val chunk = sourceCues.subList(i, (i + chunkSize).coerceAtMost(total))
+            val linesPayload = chunk.mapIndexed { idx, cue -> "${idx + 1}|${cue.text.replace("\n", " ")}" }
+                .joinToString("\n")
+
+            val prompt = """
+                다음 애니메이션 자막($sourceLangLabel)을 자연스러운 한국어로 번역해 주세요.
+                - 일본어 인명은 반드시 '성 + 이름' 순서로 표기하세요.
+                - 입력된 번호(1|...)와 줄 수를 그대로 유지하고 한국어 대사만 출력하세요.
+                $linesPayload
+            """.trimIndent()
+
+            val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
+            val translatedText = callRes.text
+            if (translatedText != null) {
+                val outLines = translatedText.lines().filter { it.isNotBlank() }
+                chunk.forEachIndexed { idx, original ->
+                    val candidate = sanitizeSubtitleText(
+                        outLines.getOrNull(idx)
+                            ?.replace(Regex("""^\s*\d+\s*\|\s*"""), "")
+                            ?.trim()
+                            .orEmpty()
+                    )
+                    // 원본 startMs, endMs 타임코드 100% 보존
+                    translatedAll.add(
+                        original.copy(text = if (candidate.isNotEmpty()) candidate else original.text)
+                    )
+                }
+            } else {
+                for (orig in chunk) {
+                    val freeKo = freeTranslateText(orig.text, fromLang = "en", toLang = "ko")
+                        ?: freeTranslateText(orig.text, fromLang = "ja", toLang = "ko")
+                    translatedAll.add(orig.copy(text = freeKo ?: orig.text))
+                }
+            }
+
+            i += chunk.size
+            val pct = (20 + ((i.toFloat() / total) * 80f)).toInt().coerceIn(20, 100)
+            withContext(Dispatchers.Main) {
+                setTranslationProgress(pct)
+                statusTextView.text = "AI번역($sourceLangLabel→한) $pct% (${translatedAll.size}/$total)"
+            }
+        }
+
+        withContext(Dispatchers.Main) {
+            setTranslationProgress(100)
+            activateKoreanSubtitleOverlay(
+                loadedCues = translatedAll,
+                labelPrefix = "AI번역($sourceLangLabel→한)",
+                hideEmbeddedAfterApply = true
+            )
+            toast("AI번역 완료 (${cues.size}줄)")
         }
     }
 
@@ -1993,20 +2331,11 @@ class MainActivity : AppCompatActivity() {
         return GeminiCallResult(text = null, lastErrorSummary = primaryError)
     }
 
-    private fun getCurrentEffectiveVideoMs(): Long {
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2000L
-        if (hasFreshVideoTime) {
-            return iframeVideoTimeMs
-        }
-        if (fallbackWallStartMs < 0L) {
-            return 0L
-        }
-        return (fallbackCueStartMs + (nowElapsed - fallbackWallStartMs).coerceAtLeast(0L)).coerceAtLeast(0L)
-    }
-
     private fun updateSubtitleAtCurrentTime() {
         if (!::subtitleTextView.isInitialized) return
+        if (hideEmbeddedSubsEnabled) {
+            suppressEmbeddedSubtitlesInWebView()
+        }
 
         if (cues.isEmpty()) {
             if (subtitleTextView.visibility != View.GONE) {
