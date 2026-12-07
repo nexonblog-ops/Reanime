@@ -5,23 +5,29 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- 외곽 라운드 프레임 -->
+    <!-- 딥 다크 베이스 -->
     <path
-        android:fillColor="#111827"
-        android:pathData="M20,20 L88,20 A6,6 0 0,1 94,26 L94,82 A6,6 0 0,1 88,88 L20,88 A6,6 0 0,1 14,82 L14,26 A6,6 0 0,1 20,20 Z" />
+        android:fillColor="#070A0F"
+        android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
 
-    <!-- 포인트 라인(Re:ANIME 강조 컬러) -->
+    <!-- 역동적인 그린 슬래시 스트로크 -->
     <path
-        android:fillColor="#22C55E"
-        android:pathData="M22,28 L86,28 L86,33 L22,33 Z" />
+        android:fillColor="#65D61D"
+        android:pathData="M14,76 L46,28 L55,28 L25,76 Z" />
+    <path
+        android:fillColor="#3BA80C"
+        android:pathData="M56,79 L88,33 L95,33 L65,79 Z" />
 
-    <!-- 중앙 재생 삼각형 심볼 -->
+    <!-- 'Re' 스타일 굵은 모노그램 -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M42,42 L72,58 L42,74 Z" />
-
-    <!-- 하단 자막/싱크 라인 바 -->
+        android:pathData="M24,34 L48,34 A11,11 0 0,1 48,56 L39,56 L51,74 L39,74 L29,57 L29,74 L24,74 Z M29,40 L29,50 L46,50 A5,5 0 0,0 46,40 Z" />
     <path
-        android:fillColor="#3B82F6"
-        android:pathData="M28,78 L80,78 L80,82 L28,82 Z" />
+        android:fillColor="#84CC16"
+        android:pathData="M52,54 C52,44 60,39 69,39 C78,39 84,45 84,54 L84,57 L60,57 C61,63 65,66 70,66 C74,66 77,64 79,61 L84,65 C80,70 75,73 69,73 C59,73 52,66 52,54 Z M60,52 L76,52 C75,47 72,45 68,45 C64,45 61,47 60,52 Z" />
+
+    <!-- 하단 자막 라인 액센트 -->
+    <path
+        android:fillColor="#65D61D"
+        android:pathData="M24,80 L84,80 L84,84 L24,84 Z" />
 </vector>
