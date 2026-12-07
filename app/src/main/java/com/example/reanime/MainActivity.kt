@@ -110,6 +110,8 @@ class MainActivity : AppCompatActivity() {
     private var currentEpisodeNum: Int = 1
     private var translateJob: Job? = null
     private var webTrackFetchCallback: ((String) -> Unit)? = null
+    private var hideEmbeddedSubsEnabled: Boolean = false
+    private var previewUntilMs: Long = 0L
 
     private val capturedTrackUrls = ConcurrentHashMap<String, Long>()
     @Volatile
@@ -309,6 +311,56 @@ class MainActivity : AppCompatActivity() {
         progressPercentText.text = "$clamped%"
     }
 
+    private fun activateKoreanSubtitleOverlay(loadedCues: List<SubtitleCue>, labelPrefix: String) {
+        cues = loadedCues
+        hideEmbeddedSubsEnabled = true
+        previewUntilMs = System.currentTimeMillis() + 3500L
+        suppressEmbeddedSubtitlesInWebView()
+        refreshStatusLabel()
+        if (loadedCues.isNotEmpty()) {
+            subtitleTextView.text = "$labelPrefix (${loadedCues.size}줄 적용됨)"
+            subtitleTextView.visibility = View.VISIBLE
+            subtitleTextView.bringToFront()
+        }
+    }
+
+    private fun suppressEmbeddedSubtitlesInWebView() {
+        val js = """
+            (function() {
+                function hideInDoc(doc) {
+                    if (!doc) return;
+                    doc.querySelectorAll('video').forEach(v => {
+                        if (v.textTracks) {
+                            for (let i = 0; i < v.textTracks.length; i++) {
+                                v.textTracks[i].mode = 'disabled';
+                            }
+                        }
+                    });
+                    doc.querySelectorAll('track').forEach(t => {
+                        t.removeAttribute('default');
+                    });
+                    if (!doc.getElementById('reanime-hide-sub-style')) {
+                        const st = doc.createElement('style');
+                        st.id = 'reanime-hide-sub-style';
+                        st.textContent = `
+                            ::cue { opacity: 0 !important; color: transparent !important; background: transparent !important; }
+                            [class*="subtitle" i], [class*="caption" i], [class*="subtitles" i], .jw-captions, .vjs-text-track-display, .plyr__captions {
+                                opacity: 0 !important;
+                                visibility: hidden !important;
+                            }
+                        `;
+                        (doc.head || doc.documentElement)?.appendChild(st);
+                    }
+                    doc.querySelectorAll('iframe').forEach(f => {
+                        try { hideInDoc(f.contentDocument); } catch (e) {}
+                    });
+                }
+                hideInDoc(document);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
     private fun buildUi() {
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -325,12 +377,13 @@ class MainActivity : AppCompatActivity() {
 
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setShadowLayer(6f, 0f, 0f, Color.BLACK)
-            setBackgroundColor(Color.parseColor("#88000000"))
-            setPadding(24, 10, 24, 10)
+            setShadowLayer(8f, 0f, 0f, Color.BLACK)
+            setBackgroundColor(Color.parseColor("#B8000000"))
+            setPadding(28, 12, 28, 12)
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
+            elevation = 999f
             visibility = View.GONE
         }
         val subParams = FrameLayout.LayoutParams(
@@ -349,6 +402,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             setBackgroundColor(Color.parseColor("#EE141414"))
             setPadding(dp(12), dp(10), dp(12), dp(14))
+            elevation = 1000f
         }
 
         toggleBtn = Button(this).apply {
@@ -356,6 +410,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 0)
             minimumWidth = 0
             minimumHeight = 0
+            elevation = 998f
             setOnClickListener { openPanel() }
         }
         rootLayout.addView(toggleBtn)
@@ -426,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         })
         row1.addView(weightedBtn("애니시아 자동자막") {
             resetAutoCloseTimer()
-            fetchSubtitleFromAnissia(null, currentEpisodeNum)
+            fetchSubtitleFromAnissia(null, currentEpisodeNum, forceSelectionDialog = true)
         })
         page1Layout.addView(row1)
 
@@ -438,6 +493,8 @@ class MainActivity : AppCompatActivity() {
         row2.addView(weightedBtn("자막 끄기") {
             resetAutoCloseTimer()
             cues = emptyList()
+            hideEmbeddedSubsEnabled = false
+            previewUntilMs = 0L
             subtitleTextView.text = ""
             subtitleTextView.visibility = View.GONE
             setTranslationProgress(0)
@@ -445,7 +502,6 @@ class MainActivity : AppCompatActivity() {
         })
         page1Layout.addView(row2)
 
-        // 둘째: 별도 애니시아 직접 검색 레이아웃
         val manualSearchBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#221E293B"))
@@ -497,7 +553,7 @@ class MainActivity : AppCompatActivity() {
                 if (q.isBlank()) {
                     toast("검색할 애니메이션 제목을 입력해 주세요.")
                 } else {
-                    fetchSubtitleFromAnissia(q, ep)
+                    fetchSubtitleFromAnissia(q, ep, forceSelectionDialog = true)
                 }
             }
         }
@@ -791,7 +847,6 @@ class MainActivity : AppCompatActivity() {
             cb?.invoke(content)
         }
 
-        // 셋째: 검색 확정 시 1회만 변환하고 'anime' 같은 군더더기 없이 딱 끊어 적용
         @JavascriptInterface
         fun onKoreanSearchSubmitted(koreanText: String) {
             val trimmed = koreanText.trim()
@@ -932,6 +987,9 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 injectAllFramesHook(view)
                 extractAnimeMetaFromPage(view)
+                if (hideEmbeddedSubsEnabled) {
+                    suppressEmbeddedSubtitlesInWebView()
+                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -996,6 +1054,9 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 setSystemBarsVisible(false)
                 applyToggleButtonStyle(fullscreen = true)
+                if (hideEmbeddedSubsEnabled) {
+                    suppressEmbeddedSubtitlesInWebView()
+                }
             }
 
             override fun onHideCustomView() {
@@ -1053,6 +1114,13 @@ class MainActivity : AppCompatActivity() {
                     const v = doc.querySelector('video');
                     if (v && window.ReAnimeBridge) {
                         window.ReAnimeBridge.onVideoTime(Math.round((v.currentTime || 0) * 1000));
+                        if (v.textTracks) {
+                            for (let i = 0; i < v.textTracks.length; i++) {
+                                if (v.textTracks[i].mode !== 'disabled') {
+                                    v.textTracks[i].mode = 'disabled';
+                                }
+                            }
+                        }
                     }
                     doc.querySelectorAll('track').forEach(t => {
                         if (t.src && window.ReAnimeBridge) {
@@ -1139,8 +1207,7 @@ class MainActivity : AppCompatActivity() {
                 val name = uri.lastPathSegment?.lowercase().orEmpty()
                 val parsed = parseAnySubtitleStream(name, inputStream)
                 withContext(Dispatchers.Main) {
-                    cues = parsed
-                    refreshStatusLabel()
+                    activateKoreanSubtitleOverlay(parsed, "로컬 자막")
                     toast("자막 ${cues.size}줄 불러옴")
                 }
             } catch (e: Exception) {
@@ -1361,7 +1428,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetchSubtitleFromAnissia(manualQuery: String?, targetEpisode: Int) {
+    private fun fetchSubtitleFromAnissia(
+        manualQuery: String?,
+        targetEpisode: Int,
+        forceSelectionDialog: Boolean = false
+    ) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
@@ -1391,9 +1462,9 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                if (candidates.size > 1 && !manualQuery.isNullOrBlank()) {
+                if (forceSelectionDialog) {
                     withContext(Dispatchers.Main) {
-                        val labels = candidates.take(8).map { "${it.subject} (#${it.animeNo})" }.toTypedArray()
+                        val labels = candidates.take(10).map { "${it.subject} (#${it.animeNo})" }.toTypedArray()
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("애니시아 작품 선택 (${targetEpisode}화)")
                             .setItems(labels) { _, which ->
@@ -1441,7 +1512,7 @@ class MainActivity : AppCompatActivity() {
 
                 if (targetDownloadUrl.isBlank()) {
                     withContext(Dispatchers.Main) {
-                        toast("'$matchedSubject' ${targetEpisode}화 직접 자막 링크가 없습니다.")
+                        toast("'$matchedSubject' ${targetEpisode}화 자막 링크가 없습니다.")
                     }
                     return@launch
                 }
@@ -1451,26 +1522,20 @@ class MainActivity : AppCompatActivity() {
                 fileConn.setRequestProperty("User-Agent", "Mozilla/5.0")
                 fileConn.connectTimeout = 10000
                 fileConn.readTimeout = 10000
-                val contentType = fileConn.contentType.orEmpty().lowercase()
                 val lowerUrl = targetDownloadUrl.lowercase()
+                val parsed = parseAnySubtitleStream(lowerUrl, fileConn.inputStream)
+                fileConn.disconnect()
 
-                if (!contentType.contains("text/html") || lowerUrl.endsWith(".ass") || lowerUrl.endsWith(".srt") || lowerUrl.endsWith(".zip") || lowerUrl.endsWith(".smi")) {
-                    val parsed = parseAnySubtitleStream(lowerUrl, fileConn.inputStream)
-                    fileConn.disconnect()
-                    if (parsed.isNotEmpty()) {
-                        withContext(Dispatchers.Main) {
-                            cues = parsed
-                            refreshStatusLabel()
-                            toast("애니시아 자막 적용 완료: $matchedSubject (${cues.size}줄)")
-                        }
-                        return@launch
+                if (parsed.isNotEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        activateKoreanSubtitleOverlay(parsed, "애니시아: $matchedSubject")
+                        toast("애니시아 자막 적용 완료: $matchedSubject (${cues.size}줄)")
                     }
-                } else {
-                    fileConn.disconnect()
+                    return@launch
                 }
 
                 withContext(Dispatchers.Main) {
-                    toast("'$matchedSubject' 자막은 외부 페이지 링크입니다. AI번역을 이용해 보세요.")
+                    toast("'$matchedSubject' 자막을 직접 불러올 수 없습니다. AI번역을 이용해 보세요.")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -1527,6 +1592,7 @@ class MainActivity : AppCompatActivity() {
             ?: cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
+    // 둘째: 속도 개선(현재 재생 구간 중심 1회 생성 + 일괄 번역) 및 기존 영어자막 숨김/표출 강화
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
@@ -1535,9 +1601,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         translateJob?.cancel()
-        setTranslationProgress(5)
+        setTranslationProgress(10)
         translateJob = CoroutineScope(Dispatchers.IO).launch {
             withContext(Dispatchers.Main) {
+                hideEmbeddedSubsEnabled = true
+                suppressEmbeddedSubtitlesInWebView()
                 statusTextView.text = "자체 자막 트랙 추출 중..."
             }
 
@@ -1568,34 +1636,30 @@ class MainActivity : AppCompatActivity() {
                 emptyList()
             }
 
-            // 첫째: 12줄에서 끊기지 않도록 에피소드 구간을 여러 블록(총 60줄 분량 / 약 15분 분량)으로 순차 생성
             if (extracted.isEmpty()) {
-                val allGenerated = mutableListOf<SubtitleCue>()
-                val segments = listOf(0 to 180, 180 to 360, 360 to 540, 540 to 720, 720 to 900)
-                for ((idx, seg) in segments.withIndex()) {
-                    withContext(Dispatchers.Main) {
-                        val genPct = (((idx + 1).toFloat() / segments.size) * 35f).toInt().coerceIn(10, 35)
-                        setTranslationProgress(genPct)
-                        statusTextView.text = "AI 자막 생성 중 (${seg.first}s~${seg.second}s)..."
-                    }
-                    val genResult = generateAiSubtitleSegment(apiKey, currentTitle, currentEpisodeNum, seg.first, seg.second)
-                    if (genResult.first.isEmpty() && allGenerated.isEmpty()) {
-                        withContext(Dispatchers.Main) {
-                            setTranslationProgress(0)
-                            toast("AI호출 실패 (${genResult.second})")
-                        }
-                        return@launch
-                    }
-                    allGenerated.addAll(genResult.first)
+                val nowSec = ((if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else 0L) / 1000L).toInt()
+                val startSec = (nowSec - 15).coerceAtLeast(0)
+                val endSec = startSec + 360
+                withContext(Dispatchers.Main) {
+                    setTranslationProgress(25)
+                    statusTextView.text = "빠른 AI 자막 생성 중 (${startSec}s~${endSec}s)..."
                 }
-                extracted = allGenerated.sortedBy { it.startMs }
+                val genResult = generateFastAiSubtitleBlock(apiKey, currentTitle, currentEpisodeNum, startSec, endSec)
+                if (genResult.first.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        setTranslationProgress(0)
+                        toast("AI호출 실패 (${genResult.second})")
+                    }
+                    return@launch
+                }
+                extracted = genResult.first
             }
 
-            translateCuesWithGemini(apiKey, extracted)
+            translateCuesWithGeminiFast(apiKey, extracted)
         }
     }
 
-    private fun generateAiSubtitleSegment(
+    private fun generateFastAiSubtitleBlock(
         apiKey: String,
         title: String,
         episode: Int,
@@ -1604,8 +1668,8 @@ class MainActivity : AppCompatActivity() {
     ): Pair<List<SubtitleCue>, String> {
         val cleanTitle = cleanEnglishAnimeTitle(title).ifBlank { "Anime" }
         val prompt = """
-            애니메이션 '$cleanTitle' Episode $episode 의 ${startSecRange}초부터 ${endSecRange}초 구간에 어울리는 자연스러운 한국어 대사 자막 14줄을 만들어 주세요.
-            중간에 멈추지 말고 ${startSecRange}초부터 ${endSecRange}초까지 고르게 배치하세요.
+            애니메이션 '$cleanTitle' Episode $episode 의 ${startSecRange}초부터 ${endSecRange}초 구간에 어울리는 자연스러운 한국어 대사 자막 32줄을 만들어 주세요.
+            중간에 멈추지 말고 ${startSecRange}초부터 ${endSecRange}초까지 이어지게 배치하세요.
             반드시 아래 형식으로만 출력하세요(설명/마크다운 금지):
             시작초|끝초|한국어대사
         """.trimIndent()
@@ -1736,9 +1800,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    private suspend fun translateCuesWithGemini(apiKey: String, sourceCues: List<SubtitleCue>) {
+    private suspend fun translateCuesWithGeminiFast(apiKey: String, sourceCues: List<SubtitleCue>) {
         val translatedAll = mutableListOf<SubtitleCue>()
-        val chunkSize = 25
+        val chunkSize = 40
         val total = sourceCues.size
 
         var i = 0
@@ -1774,7 +1838,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             i += chunk.size
-            val pct = (35 + ((i.toFloat() / total) * 65f)).toInt().coerceIn(35, 100)
+            val pct = (40 + ((i.toFloat() / total) * 60f)).toInt().coerceIn(40, 100)
             withContext(Dispatchers.Main) {
                 setTranslationProgress(pct)
                 statusTextView.text = "AI번역 진행 중: $pct% (${translatedAll.size}/$total)"
@@ -1782,9 +1846,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         withContext(Dispatchers.Main) {
-            cues = translatedAll
             setTranslationProgress(100)
-            refreshStatusLabel()
+            activateKoreanSubtitleOverlay(translatedAll, "AI번역")
             toast("AI번역 완료 (${cues.size}줄)")
         }
     }
@@ -1848,10 +1911,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSubtitleAtCurrentTime() {
+        if (hideEmbeddedSubsEnabled) {
+            suppressEmbeddedSubtitlesInWebView()
+        }
+
         if (cues.isEmpty()) {
             if (subtitleTextView.visibility != View.GONE) {
                 subtitleTextView.visibility = View.GONE
             }
+            return
+        }
+
+        val nowWallMs = System.currentTimeMillis()
+        if (nowWallMs < previewUntilMs) {
+            subtitleTextView.visibility = View.VISIBLE
+            subtitleTextView.bringToFront()
             return
         }
 
@@ -1881,6 +1955,7 @@ class MainActivity : AppCompatActivity() {
         if (active != null) {
             subtitleTextView.text = active.text
             subtitleTextView.visibility = View.VISIBLE
+            subtitleTextView.bringToFront()
         } else {
             subtitleTextView.visibility = View.GONE
         }
