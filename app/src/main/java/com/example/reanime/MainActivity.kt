@@ -128,7 +128,6 @@ class MainActivity : AppCompatActivity() {
     private var webTrackFetchCallback: ((String) -> Unit)? = null
     private var hideEmbeddedSubsEnabled: Boolean = false
 
-    // 원자막 실시간 감지 기반 자동 동기화 상태
     @Volatile
     private var liveOriginalCueText: String = ""
 
@@ -141,7 +140,16 @@ class MainActivity : AppCompatActivity() {
     private val capturedTracks = ConcurrentHashMap<String, CapturedTrackInfo>()
 
     @Volatile
+    private var capturedVideoStreamUrl: String = ""
+
+    @Volatile
+    private var capturedVideoReferer: String = ""
+
+    @Volatile
     private var iframeVideoTimeMs: Long = -1L
+
+    @Volatile
+    private var iframeVideoDurationMs: Long = -1L
 
     @Volatile
     private var iframeVideoPaused: Boolean = false
@@ -356,7 +364,10 @@ class MainActivity : AppCompatActivity() {
         liveOriginalCueText = ""
         lastLiveCueEventElapsedMs = 0L
         hideEmbeddedSubsEnabled = false
+        capturedVideoStreamUrl = ""
+        capturedVideoReferer = ""
         iframeVideoTimeMs = -1L
+        iframeVideoDurationMs = -1L
         iframeVideoPaused = false
         lastVideoTimeUpdateElapsedMs = 0L
         fallbackWallStartMs = -1L
@@ -422,15 +433,28 @@ class MainActivity : AppCompatActivity() {
         progressPercentText.text = "$clamped%"
     }
 
-    private fun sanitizeSubtitleText(raw: String): String =
-        raw.replace(Regex("""<[^>]+>"""), "")
+    private fun sanitizeSubtitleText(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("""<[^>]+>"""), "")
             .replace(Regex("""\{[^}]*\}"""), "")
+            .replace(Regex("""\*[^*\n]+\*"""), "")
+            .replace(Regex("""https?://\S+|\b[a-z0-9.-]+\.(?:ai|com|net|org|tv|gg|to|cc|me)\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""[ \t]+"""), " ")
             .trim()
 
+        val hasCjkOrHangul = cleaned.any { ch ->
+            ch.code in 0xAC00..0xD7A3 ||
+                ch.code in 0x3131..0x318E ||
+                ch.code in 0x3040..0x30FF ||
+                ch.code in 0x4E00..0x9FFF
+        }
+        return if (hasCjkOrHangul) cleaned else ""
+    }
+
     private fun normalizeCueKey(raw: String): String =
-        sanitizeSubtitleText(raw)
-            .lowercase()
+        raw.lowercase()
+            .replace(Regex("""<[^>]+>"""), "")
+            .replace(Regex("""\{[^}]*\}"""), "")
             .replace(Regex("""[^\p{L}\p{N}]"""), "")
 
     private fun isUnrelatedOrPromoLine(text: String, currentAnimeTitle: String): Boolean {
@@ -451,10 +475,11 @@ class MainActivity : AppCompatActivity() {
         return loadedCues.any { it.endMs > it.startMs && it.text.isNotBlank() }
     }
 
-    private fun activateKoreanSubtitleOverlay(
+    private fun applyTranslatedCuesImmediate(
         loadedCues: List<SubtitleCue>,
         labelPrefix: String,
-        hideEmbeddedAfterApply: Boolean = false
+        hideEmbeddedAfterApply: Boolean,
+        isFinal: Boolean
     ) {
         val cleaned = loadedCues
             .map { it.copy(text = sanitizeSubtitleText(it.text)) }
@@ -469,29 +494,152 @@ class MainActivity : AppCompatActivity() {
         for (cue in cleaned) {
             if (cue.originalText.isNotBlank()) {
                 val key = normalizeCueKey(cue.originalText)
-                if (key.isNotEmpty()) {
+                if (key.length >= 4) {
                     originalToKoreanMap[key] = cue.text
                 }
             }
         }
 
         cues = cleaned
-        val startCandidate = if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else cleaned.first().startMs
-        resetFallbackClock(startCandidate)
+        if (fallbackWallStartMs < 0L) {
+            val startCandidate = if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else cleaned.first().startMs
+            resetFallbackClock(startCandidate)
+        }
         hideEmbeddedSubsEnabled = hideEmbeddedAfterApply
         if (hideEmbeddedSubsEnabled) {
             suppressEmbeddedSubtitlesInWebView()
         }
         applySubtitleMarginForState(isFullscreenMode)
-        refreshStatusLabel()
-        statusTextView.text = "$labelPrefix (${cues.size}줄 자동싱크) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
+        if (isFinal) {
+            refreshStatusLabel()
+            statusTextView.text = "$labelPrefix (${cues.size}줄 자동싱크) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
+        }
         updateSubtitleAtCurrentTime()
     }
 
+    private fun activateKoreanSubtitleOverlay(
+        loadedCues: List<SubtitleCue>,
+        labelPrefix: String,
+        hideEmbeddedAfterApply: Boolean = false
+    ) {
+        applyTranslatedCuesImmediate(
+            loadedCues = loadedCues,
+            labelPrefix = labelPrefix,
+            hideEmbeddedAfterApply = hideEmbeddedAfterApply,
+            isFinal = true
+        )
+    }
+
     /**
-     * 원자막(영어/일어/중국어)을 화면에서 투명하게 숨기되, 텍스트 트랙 데이터와 DOM 변화는 계속 읽어서
-     * 번역된 한국어 자막이 원자막 타이밍에 정확히 맞춰 출력되도록 합니다.
+     * 외부 크로스 도메인 iframe 플레이어의 경우 바깥 CSS가 내부로 들어가지 못하므로,
+     * 네트워크에서 가로챈 실제 스트림(.m3u8/.mp4)과 번역된 한국어 VTT 트랙을 결합한
+     * 직접 HTML5 <video> 플레이어로 교체해 100% 정확한 프레임 싱크와 원자막 제거를 동시에 달성합니다.
      */
+    private fun switchToDirectSyncedPlayerIfAvailable() {
+        val streamUrl = capturedVideoStreamUrl
+        if (streamUrl.isBlank()) {
+            toast("직접 스트림(.m3u8/.mp4)이 아직 감지되지 않았습니다. 영상을 먼저 재생해 주세요.")
+            return
+        }
+        if (cues.isEmpty()) {
+            toast("먼저 AI번역 또는 자막 파일을 적용해 주세요.")
+            return
+        }
+
+        val vttBuilder = StringBuilder("WEBVTT\n\n")
+        cues.forEachIndexed { idx, cue ->
+            val adjStart = (cue.startMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(0L)
+            val adjEnd = (cue.endMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(adjStart + 400L)
+            vttBuilder.append("${idx + 1}\n")
+            vttBuilder.append("${formatVttTimestamp(adjStart)} --> ${formatVttTimestamp(adjEnd)}\n")
+            vttBuilder.append("${cue.text}\n\n")
+        }
+
+        val safeStream = JSONObject.quote(streamUrl)
+        val safeVtt = JSONObject.quote(vttBuilder.toString())
+        val startSec = if (iframeVideoTimeMs > 0L) iframeVideoTimeMs / 1000.0 else 0.0
+
+        val html = """
+            <!DOCTYPE html>
+            <html>
+            <head>
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+            <style>
+                html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden; }
+                video { width:100%; height:100%; object-fit:contain; background:#000; }
+                video::cue {
+                    background: rgba(0,0,0,0.72);
+                    color: #ffffff;
+                    font-weight: bold;
+                }
+            </style>
+            <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+            </head>
+            <body>
+            <video id="directPlayer" controls autoplay playsinline></video>
+            <script>
+                const streamUrl = $safeStream;
+                const vttText = $safeVtt;
+                const video = document.getElementById('directPlayer');
+
+                const vttBlob = new Blob([vttText], { type: 'text/vtt' });
+                const vttUrl = URL.createObjectURL(vttBlob);
+                const track = document.createElement('track');
+                track.kind = 'subtitles';
+                track.label = '한국어';
+                track.srclang = 'ko';
+                track.src = vttUrl;
+                track.default = true;
+                video.appendChild(track);
+
+                function attachAndPlay() {
+                    if (streamUrl.includes('.m3u8') && window.Hls && Hls.isSupported()) {
+                        const hls = new Hls();
+                        hls.loadSource(streamUrl);
+                        hls.attachMedia(video);
+                        hls.on(Hls.Events.MANIFEST_PARSED, function() {
+                            if ($startSec > 0) video.currentTime = $startSec;
+                            video.play().catch(()=>{});
+                        });
+                    } else {
+                        video.src = streamUrl;
+                        video.addEventListener('loadedmetadata', () => {
+                            if ($startSec > 0) video.currentTime = $startSec;
+                            video.play().catch(()=>{});
+                        });
+                    }
+                }
+                attachAndPlay();
+
+                setInterval(() => {
+                    if (window.ReAnimeBridge) {
+                        window.ReAnimeBridge.onVideoTime(
+                            Math.round((video.currentTime || 0) * 1000),
+                            Math.round((video.duration || 0) * 1000),
+                            !!video.paused
+                        );
+                    }
+                }, 120);
+            </script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        // 자체 플레이어 내장 <track>이 100% 프레임 정확도로 자막을 그리므로 중복 오버레이 숨김
+        subtitleTextView.visibility = View.GONE
+        cues = emptyList()
+        webView.loadDataWithBaseURL("https://reanime.cz/", html, "text/html", "UTF-8", null)
+        toast("직접 플레이어 + 한국어 트랙 내장 싱크 고정 완료!")
+    }
+
+    private fun formatVttTimestamp(ms: Long): String {
+        val h = ms / 3_600_000L
+        val m = (ms % 3_600_000L) / 60_000L
+        val s = (ms % 60_000L) / 1_000L
+        val milli = ms % 1_000L
+        return String.format("%02d:%02d:%02d.%03d", h, m, s, milli)
+    }
+
     private fun suppressEmbeddedSubtitlesInWebView() {
         if (!::webView.isInitialized) return
         val js = """
@@ -570,9 +718,9 @@ class MainActivity : AppCompatActivity() {
 
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setShadowLayer(12f, 0f, 0f, Color.BLACK)
-            background = null
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setBackgroundColor(Color.parseColor("#B8000000"))
+            setShadowLayer(8f, 0f, 0f, Color.BLACK)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -686,6 +834,10 @@ class MainActivity : AppCompatActivity() {
         row2.addView(weightedBtn("AI번역") {
             resetAutoCloseTimer()
             startVideoTrackTranslation()
+        })
+        row2.addView(weightedBtn("싱크고정 플레이어") {
+            resetAutoCloseTimer()
+            switchToDirectSyncedPlayerIfAvailable()
         })
         row2.addView(weightedBtn("자막 끄기") {
             resetAutoCloseTimer()
@@ -977,9 +1129,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun weightedBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
         text = label
-        textSize = 11f
+        textSize = 10.5f
+        minimumWidth = 0
+        setPadding(dp(4), dp(6), dp(4), dp(6))
         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(4)
+            marginEnd = dp(3)
         }
         setOnClickListener { onClick() }
     }
@@ -1075,8 +1229,11 @@ class MainActivity : AppCompatActivity() {
 
     inner class PlayerBridge {
         @JavascriptInterface
-        fun onVideoTime(ms: Long, paused: Boolean) {
+        fun onVideoTime(ms: Long, durationMs: Long, paused: Boolean) {
             iframeVideoPaused = paused
+            if (durationMs > 10_000L) {
+                iframeVideoDurationMs = durationMs
+            }
             if (ms >= 0L) {
                 val prev = iframeVideoTimeMs
                 iframeVideoTimeMs = ms
@@ -1087,13 +1244,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        /**
-         * 플레이어가 화면에 원자막 한 줄을 띄우거나 바꿀 때 실시간으로 호출됩니다.
-         * 원자막은 CSS로 투명 처리하고, 여기서 받은 원자막 원문과 일치하는 한국어 자막을 즉시 띄웁니다.
-         */
         @JavascriptInterface
         fun onLiveOriginalSubtitle(rawText: String) {
-            liveOriginalCueText = sanitizeSubtitleText(rawText)
+            liveOriginalCueText = rawText.trim()
             lastLiveCueEventElapsedMs = SystemClock.elapsedRealtime()
         }
 
@@ -1236,7 +1389,10 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 capturedTracks.clear()
+                capturedVideoStreamUrl = ""
+                capturedVideoReferer = ""
                 iframeVideoTimeMs = -1L
+                iframeVideoDurationMs = -1L
                 iframeVideoPaused = false
                 lastVideoTimeUpdateElapsedMs = 0L
                 liveOriginalCueText = ""
@@ -1289,6 +1445,17 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 val lower = url.lowercase()
+
+                // 실제 영상 스트림(.m3u8 마스터 플레이리스트 또는 .mp4) URL 포착
+                if ((lower.contains(".m3u8") || lower.contains(".mp4")) &&
+                    !lower.contains("preview") && !lower.contains("thumb")
+                ) {
+                    if (capturedVideoStreamUrl.isBlank() || lower.contains("master") || lower.contains("index")) {
+                        capturedVideoStreamUrl = url
+                        capturedVideoReferer = request.requestHeaders?.get("Referer").orEmpty()
+                    }
+                }
+
                 val looksLikeSub = lower.contains(".vtt") ||
                     lower.contains(".srt") ||
                     lower.contains(".ass") ||
@@ -1419,6 +1586,29 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
+                // 외부 iframe 플레이어가 부모 창으로 보내는 postMessage 시간/상태 이벤트 수신
+                if (!window.__reanimePostMsgHooked) {
+                    window.__reanimePostMsgHooked = true;
+                    window.addEventListener('message', function(ev) {
+                        if (!window.ReAnimeBridge) return;
+                        let data = ev.data;
+                        if (typeof data === 'string') {
+                            try { data = JSON.parse(data); } catch (e) { return; }
+                        }
+                        if (!data || typeof data !== 'object') return;
+                        const cur = data.currentTime ?? data.position ?? data.time ?? data.seconds;
+                        const dur = data.duration ?? data.totalTime ?? -1;
+                        if (typeof cur === 'number' && isFinite(cur) && cur >= 0) {
+                            const curMs = cur > 10000 ? Math.round(cur) : Math.round(cur * 1000);
+                            const durMs = (typeof dur === 'number' && isFinite(dur) && dur > 0)
+                                ? (dur > 10000 ? Math.round(dur) : Math.round(dur * 1000))
+                                : -1;
+                            const paused = !!(data.paused || data.event === 'pause' || data.state === 'paused');
+                            window.ReAnimeBridge.onVideoTime(curMs, durMs, paused);
+                        }
+                    }, true);
+                }
+
                 function pickMainVideo(doc) {
                     const videos = Array.from(doc.querySelectorAll('video'));
                     if (videos.length === 0) return null;
@@ -1426,6 +1616,20 @@ class MainActivity : AppCompatActivity() {
                         || videos.find(v => (v.duration || 0) > 60)
                         || videos.find(v => !v.paused && v.currentTime > 0)
                         || videos[0];
+                }
+
+                function parseClockFromDom(doc) {
+                    if (!doc || !doc.body) return null;
+                    const txt = doc.body.innerText || '';
+                    const m = txt.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?\s*\/\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+                    if (!m) return null;
+                    const toSec = (a, b, c) => c ? (parseInt(a,10)*3600 + parseInt(b,10)*60 + parseInt(c,10)) : (parseInt(a,10)*60 + parseInt(b,10));
+                    const cur = toSec(m[1], m[2], m[3]);
+                    const dur = toSec(m[4], m[5], m[6]);
+                    if (dur > 30 && cur >= 0 && cur <= dur + 5) {
+                        return { curMs: cur * 1000, durMs: dur * 1000 };
+                    }
+                    return null;
                 }
 
                 function readCurrentCaptionText(doc, activeVideo) {
@@ -1458,11 +1662,17 @@ class MainActivity : AppCompatActivity() {
                     if (!doc) return;
                     bindSearchHooks(doc);
                     const activeVideo = pickMainVideo(doc);
-                    if (activeVideo && window.ReAnimeBridge) {
-                        window.ReAnimeBridge.onVideoTime(
-                            Math.round((activeVideo.currentTime || 0) * 1000),
-                            !!activeVideo.paused
-                        );
+                    const clockDom = parseClockFromDom(doc);
+                    if (window.ReAnimeBridge) {
+                        if (activeVideo) {
+                            const curMs = Math.round((activeVideo.currentTime || 0) * 1000);
+                            const durMs = (activeVideo.duration && isFinite(activeVideo.duration) && activeVideo.duration > 30)
+                                ? Math.round(activeVideo.duration * 1000)
+                                : (clockDom ? clockDom.durMs : -1);
+                            window.ReAnimeBridge.onVideoTime(curMs, durMs, !!activeVideo.paused);
+                        } else if (clockDom) {
+                            window.ReAnimeBridge.onVideoTime(clockDom.curMs, clockDom.durMs, false);
+                        }
                         const liveCap = readCurrentCaptionText(doc, activeVideo);
                         window.ReAnimeBridge.onLiveOriginalSubtitle(liveCap || '');
                     }
@@ -1583,7 +1793,7 @@ class MainActivity : AppCompatActivity() {
                 val parsed = parseAnySubtitleStream(name, inputStream)
                 withContext(Dispatchers.Main) {
                     if (isValidSubtitleList(parsed)) {
-                        activateKoreanSubtitleOverlay(parsed, "로컬 자막", hideEmbeddedAfterApply = false)
+                        activateKoreanSubtitleOverlay(parsed, "로컬 자막", hideEmbeddedAfterApply = true)
                         toast("자막 ${cues.size}줄 불러옴")
                     } else {
                         toast("자막 내용을 읽을 수 없습니다.")
@@ -1921,7 +2131,7 @@ class MainActivity : AppCompatActivity() {
                     if (isValidSubtitleList(parsed)) {
                         withContext(Dispatchers.Main) {
                             isBusyWork = false
-                            activateKoreanSubtitleOverlay(parsed, "애니시아: $matchedSubject ${targetEpisode}화", hideEmbeddedAfterApply = false)
+                            activateKoreanSubtitleOverlay(parsed, "애니시아: $matchedSubject ${targetEpisode}화", hideEmbeddedAfterApply = true)
                             toast("애니시아 자막 적용 완료: $matchedSubject ${targetEpisode}화 (${cues.size}줄)")
                             resetAutoCloseTimer()
                         }
@@ -1991,7 +2201,7 @@ class MainActivity : AppCompatActivity() {
         val onSubtitleApplied: (List<SubtitleCue>) -> Unit = { parsed ->
             if (isValidSubtitleList(parsed) && !appliedInPopup) {
                 appliedInPopup = true
-                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject", hideEmbeddedAfterApply = false)
+                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject", hideEmbeddedAfterApply = true)
                 toast("송출자막 즉시 적용 (${parsed.size}줄)")
                 popupDialog?.dismiss()
                 resetAutoCloseTimer()
@@ -2314,7 +2524,7 @@ class MainActivity : AppCompatActivity() {
         sourceLangLabel: String
     ) {
         val translatedAll = mutableListOf<SubtitleCue>()
-        val chunkSize = 80
+        val chunkSize = 140
         val total = sourceCues.size
         var quotaExhaustedInSession = false
 
@@ -2351,8 +2561,6 @@ class MainActivity : AppCompatActivity() {
                     )
                     val finalText = if (candidate.isNotEmpty() && !isUnrelatedOrPromoLine(candidate, currentTitle)) {
                         candidate
-                    } else if (!isUnrelatedOrPromoLine(original.text, currentTitle)) {
-                        original.text
                     } else {
                         ""
                     }
@@ -2370,11 +2578,12 @@ class MainActivity : AppCompatActivity() {
                         continue
                     }
                     val freeKo = freeTranslateText(orig.text, fromLang = "en", toLang = "ko")
-                        ?: freeTranslateText(orig.text, fromLang = "ja", toLang = "ko")
-                    val resolved = freeKo ?: orig.text
+                        ?.replace(Regex("""(?i)\bmy\s*memory\b.*$"""), "")
+                        ?.trim()
+                    val cleanFree = sanitizeSubtitleText(freeKo.orEmpty())
                     translatedAll.add(
                         orig.copy(
-                            text = if (isUnrelatedOrPromoLine(resolved, currentTitle)) "" else resolved,
+                            text = if (isUnrelatedOrPromoLine(cleanFree, currentTitle)) "" else cleanFree,
                             originalText = orig.text
                         )
                     )
@@ -2383,10 +2592,16 @@ class MainActivity : AppCompatActivity() {
 
             i += chunk.size
             val pct = (20 + ((i.toFloat() / total) * 80f)).toInt().coerceIn(20, 100)
+            val modeTag = if (quotaExhaustedInSession) "무료폴백" else "AI번역"
             withContext(Dispatchers.Main) {
                 setTranslationProgress(pct)
-                val modeTag = if (quotaExhaustedInSession) "무료폴백" else "AI번역"
                 statusTextView.text = "$modeTag $pct% (${translatedAll.size}/$total)"
+                applyTranslatedCuesImmediate(
+                    loadedCues = translatedAll,
+                    labelPrefix = modeTag,
+                    hideEmbeddedAfterApply = true,
+                    isFinal = (i >= total)
+                )
             }
         }
 
@@ -2425,8 +2640,8 @@ class MainActivity : AppCompatActivity() {
                     conn.setRequestProperty("x-goog-api-key", apiKey)
                 }
                 conn.doOutput = true
-                conn.connectTimeout = 8000
-                conn.readTimeout = 20000
+                conn.connectTimeout = 6000
+                conn.readTimeout = 15000
 
                 val body = JSONObject().apply {
                     put("contents", JSONArray().apply {
@@ -2491,12 +2706,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun lookupTranslatedLineForLiveOriginal(rawOrig: String): String? {
         val key = normalizeCueKey(rawOrig)
-        if (key.isEmpty()) return null
+        if (key.length < 4) return null
         originalToKoreanMap[key]?.let { return it }
-        // 부분 일치(줄바꿈/구두점 차이 보완)
         return cues.firstOrNull { cue ->
             val ck = normalizeCueKey(cue.originalText)
-            ck.isNotEmpty() && (ck.contains(key) || key.contains(ck))
+            ck.length >= 6 && key.length >= 6 && (ck == key || ck.startsWith(key) || key.startsWith(ck))
         }?.text
     }
 
@@ -2516,8 +2730,8 @@ class MainActivity : AppCompatActivity() {
 
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        // 1순위: 플레이어에서 실시간으로 감지된 원자막 텍스트와 1:1 자동 동기화
-        val hasRecentLiveEvent = (nowElapsed - lastLiveCueEventElapsedMs) <= 1000L
+        // 1순위: 실시간 감지된 원자막과 1:1 매칭
+        val hasRecentLiveEvent = (nowElapsed - lastLiveCueEventElapsedMs) <= 800L
         if (hasRecentLiveEvent && originalToKoreanMap.isNotEmpty()) {
             val liveOrig = liveOriginalCueText
             if (liveOrig.isBlank()) {
@@ -2534,7 +2748,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 2순위: 비디오 재생 시간(currentTime) 기반 동기화
+        // 2순위: postMessage / DOM에서 받은 정확한 재생 시간(ms)
         val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2500L
         if (hasFreshVideoTime) {
             renderCueForTime(iframeVideoTimeMs)
@@ -2566,7 +2780,7 @@ class MainActivity : AppCompatActivity() {
         val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs && it.text.isNotBlank() }
             ?: cues.filter { it.text.isNotBlank() }
                 .minByOrNull { abs(it.startMs - adjustedMs) }
-                ?.takeIf { abs(it.startMs - adjustedMs) <= 1200L }
+                ?.takeIf { abs(it.startMs - adjustedMs) <= 1000L }
 
         if (active != null && active.text.isNotBlank()) {
             subtitleTextView.text = active.text
