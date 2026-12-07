@@ -87,7 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var syncOffsetSec: Double = 0.0
     private var fontSizeSp: Float = 18f
     private var verticalMarginPx: Int = 120
-    private var autoCloseSeconds: Int = 3 // 기본 3초, 3~10초 조절 가능
+    private var autoCloseSeconds: Int = 3
 
     private var cues: List<SubtitleCue> = emptyList()
     private var currentTitle: String = ""
@@ -106,7 +106,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 여덟째: 하단 레이아웃 자동 닫힘 Runnable
     private val autoCloseRunnable = Runnable {
         closePanel()
     }
@@ -115,7 +114,6 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("reanime_prefs", Context.MODE_PRIVATE)
     }
 
-    // 첫째: 한글 제목 -> 영제 즉시 변환 사전
     private val koToEnTitles = mapOf(
         "진격의 거인" to "Attack on Titan",
         "나루토" to "Naruto",
@@ -189,7 +187,6 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
-    // 일곱째 & 여덟째: 패널 열기/닫기 및 자동 닫힘 타이머 제어
     private fun openPanel() {
         panelContainer.visibility = View.VISIBLE
         toggleBtn.visibility = View.GONE
@@ -250,6 +247,14 @@ class MainActivity : AppCompatActivity() {
         }
         rootLayout.addView(subtitleTextView, subParams)
 
+        // panelContainer를 먼저 초기화한 뒤 toggleBtn 스타일을 적용
+        panelContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#EE141414"))
+            setPadding(dp(12), dp(10), dp(12), dp(14))
+        }
+
         toggleBtn = Button(this).apply {
             text = "+"
             setPadding(0, 0, 0, 0)
@@ -258,14 +263,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { openPanel() }
         }
         rootLayout.addView(toggleBtn)
-        applyToggleButtonStyle(fullscreen = isFullscreenMode)
-
-        panelContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#EE141414"))
-            setPadding(dp(12), dp(10), dp(12), dp(14))
-        }
+        applyToggleButtonStyle(fullscreen = false)
 
         val topHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -289,7 +287,6 @@ class MainActivity : AppCompatActivity() {
         topHeader.addView(closePanelBtn)
         panelContainer.addView(topHeader)
 
-        // 넷째: AI번역 % 게이지 바
         val gaugeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -323,7 +320,6 @@ class MainActivity : AppCompatActivity() {
         tabBar.addView(tab3Btn)
         panelContainer.addView(tabBar)
 
-        // [1페이지] 넷째(애니시아 검색창 제거), 셋째("AI번역"), 둘째/다섯째 기능
         page1Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -353,7 +349,6 @@ class MainActivity : AppCompatActivity() {
         })
         page1Layout.addView(row2)
 
-        // [2페이지] 여섯째: 초기화 버튼 제거, 라벨(싱크 조절 / 폰트 크기 / 자막 위치) 터치 시 개별 초기화
         page2Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -420,7 +415,6 @@ class MainActivity : AppCompatActivity() {
         styleRow.addView(styleInner)
         page2Layout.addView(styleRow)
 
-        // [3페이지] Gemini API 키 + 여덟째(자동 닫힘 3~10초 조절)
         page3Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -513,9 +507,7 @@ class MainActivity : AppCompatActivity() {
                 rightMargin = dp(14)
             }
         }
-        if (panelContainer.visibility == View.VISIBLE) {
-            toggleBtn.visibility = View.GONE
-        }
+        toggleBtn.visibility = if (panelContainer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
     }
 
     private fun selectPage(page: Int) {
@@ -613,7 +605,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 첫째: 검색창에서 한글 입력 시 영문 제목으로 원터치 변환 및 검색 실행
         @JavascriptInterface
         fun onKoreanSearchSubmitted(koreanText: String) {
             val trimmed = koreanText.trim()
@@ -985,7 +976,6 @@ class MainActivity : AppCompatActivity() {
     private fun toMs(h: Long, m: Long, s: Long, ms: Long): Long =
         ((h * 3600) + (m * 60) + s) * 1000 + ms
 
-    // 다섯째: 영문 애니메이션 제목을 한글 제목으로 변환해 애니시아 검색
     private fun fetchSubtitleFromAnissia() {
         val rawEngTitle = currentTitle
             .replace(Regex("""(?i)\b(watch|free|anime|online|sub|dub|episode\s*\d+|season\s*\d+|re:anime)\b"""), "")
@@ -1104,7 +1094,6 @@ class MainActivity : AppCompatActivity() {
         return engTitle.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
-    // 둘째 & 넷째: 자체 영어자막 기반 Gemini AI 번역 및 % 게이지 표시
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
