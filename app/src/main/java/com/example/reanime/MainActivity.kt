@@ -38,6 +38,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -50,6 +51,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 data class SubtitleCue(
@@ -93,6 +95,7 @@ class MainActivity : AppCompatActivity() {
     private var currentTitle: String = ""
     private var currentEpisodeNum: Int = 1
     private var translateJob: Job? = null
+    private var webTrackFetchCallback: ((String) -> Unit)? = null
 
     private val capturedTrackUrls = ConcurrentHashMap<String, Long>()
     @Volatile
@@ -114,6 +117,7 @@ class MainActivity : AppCompatActivity() {
         getSharedPreferences("reanime_prefs", Context.MODE_PRIVATE)
     }
 
+    // 인기작 + 연재작/완결작 한글 -> 영제 매핑 확장
     private val koToEnTitles = mapOf(
         "진격의 거인" to "Attack on Titan",
         "나루토" to "Naruto",
@@ -128,7 +132,43 @@ class MainActivity : AppCompatActivity() {
         "나 혼자만 레벨업" to "Solo Leveling",
         "주술회전" to "Jujutsu Kaisen",
         "최애의 아이" to "Oshi no Ko",
-        "귀멸의 칼날" to "Demon Slayer"
+        "귀멸의 칼날" to "Demon Slayer",
+        "명탐정 코난" to "Case Closed",
+        "코난" to "Case Closed",
+        "코노스바" to "KonoSuba",
+        "이 멋진 세계에 축복을" to "KonoSuba",
+        "던전에서 만남을 추구하면 안 되는 걸까" to "Is It Wrong to Try to Pick Up Girls in a Dungeon",
+        "던만추" to "Is It Wrong to Try to Pick Up Girls in a Dungeon",
+        "무직전생" to "Mushoku Tensei",
+        "소드 아트 온라인" to "Sword Art Online",
+        "사오정" to "Sword Art Online",
+        "리제로" to "Re:ZERO",
+        "re:제로" to "Re:ZERO",
+        "오버로드" to "Overlord",
+        "스파이 패밀리" to "SPY x FAMILY",
+        "체인소 맨" to "Chainsaw Man",
+        "블루 록" to "Blue Lock",
+        "하이큐" to "Haikyu",
+        "드래곤볼" to "Dragon Ball",
+        "블리치" to "Bleach",
+        "헌터x헌터" to "Hunter x Hunter",
+        "헌터 헌터" to "Hunter x Hunter",
+        "강철의 연금술사" to "Fullmetal Alchemist",
+        "코드 기아스" to "Code Geass",
+        "장송의 프리렌" to "Frieren: Beyond Journey's End",
+        "프리렌" to "Frieren: Beyond Journey's End",
+        "봇치 더 록" to "Bocchi the Rock!",
+        "던전밥" to "Delicious in Dungeon",
+        "약사의 혼잣말" to "The Apothecary Diaries",
+        "단다단" to "DAN DA DAN",
+        "괴수 8호" to "Kaiju No. 8",
+        "나의 히어로 아카데미아" to "My Hero Academia",
+        "나히아" to "My Hero Academia",
+        "도쿄 리벤저스" to "Tokyo Revengers",
+        "기생수" to "Parasyte",
+        "일곱 개의 대죄" to "The Seven Deadly Sins",
+        "전생 귀족" to "As a Reincarnated Aristocrat",
+        "여신" to "Oh! My Goddess"
     )
 
     private val adKeywords = listOf(
@@ -247,7 +287,6 @@ class MainActivity : AppCompatActivity() {
         }
         rootLayout.addView(subtitleTextView, subParams)
 
-        // panelContainer를 먼저 초기화한 뒤 toggleBtn 스타일을 적용
         panelContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -349,6 +388,7 @@ class MainActivity : AppCompatActivity() {
         })
         page1Layout.addView(row2)
 
+        // 넷째 요구사항: 좌우 슬라이드 없이 폰트/위치 +- 버튼이 한눈에 다 보이도록 줄 분리
         page2Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -359,61 +399,64 @@ class MainActivity : AppCompatActivity() {
             refreshStatusLabel()
             toast("싱크가 0.0s로 초기화되었습니다.")
         })
-        val syncScroll = HorizontalScrollView(this)
         val syncRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        syncRow.addView(miniBtn("-1.0s") { adjustSync(-1.0) })
-        syncRow.addView(miniBtn("-0.1s") { adjustSync(-0.1) })
-        syncRow.addView(miniBtn("+0.1s") { adjustSync(0.1) })
-        syncRow.addView(miniBtn("+1.0s") { adjustSync(1.0) })
-        syncScroll.addView(syncRow)
-        page2Layout.addView(syncScroll)
+        syncRow.addView(weightedMiniBtn("-1.0s") { adjustSync(-1.0) })
+        syncRow.addView(weightedMiniBtn("-0.1s") { adjustSync(-0.1) })
+        syncRow.addView(weightedMiniBtn("+0.1s") { adjustSync(0.1) })
+        syncRow.addView(weightedMiniBtn("+1.0s") { adjustSync(1.0) })
+        page2Layout.addView(syncRow)
 
-        val styleRow = HorizontalScrollView(this)
-        val styleInner = LinearLayout(this).apply {
+        val fontLine = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, 0)
         }
-        styleInner.addView(resettableChipLabel("폰트 크기(초기화)") {
+        fontLine.addView(resettableWeightLabel("폰트 크기(초기화)") {
             fontSizeSp = 18f
             subtitleTextView.textSize = fontSizeSp
             saveSettings()
             refreshStatusLabel()
             toast("폰트 크기가 초기화되었습니다.")
         })
-        styleInner.addView(miniBtn("폰트(-)") {
+        fontLine.addView(weightedMiniBtn("폰트(-)") {
             fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(10f)
             subtitleTextView.textSize = fontSizeSp
             saveSettings()
             refreshStatusLabel()
         })
-        styleInner.addView(miniBtn("폰트(+)") {
+        fontLine.addView(weightedMiniBtn("폰트(+)") {
             fontSizeSp = (fontSizeSp + 2f).coerceAtMost(42f)
             subtitleTextView.textSize = fontSizeSp
             saveSettings()
             refreshStatusLabel()
         })
-        styleInner.addView(resettableChipLabel("자막 위치(초기화)") {
+        page2Layout.addView(fontLine)
+
+        val posLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        posLine.addView(resettableWeightLabel("자막 위치(초기화)") {
             verticalMarginPx = 120
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
             toast("자막 위치가 초기화되었습니다.")
         })
-        styleInner.addView(miniBtn("위치(▲)") {
+        posLine.addView(weightedMiniBtn("위치(▲)") {
             verticalMarginPx = (verticalMarginPx - 24).coerceAtLeast(16)
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
         })
-        styleInner.addView(miniBtn("위치(▼)") {
+        posLine.addView(weightedMiniBtn("위치(▼)") {
             verticalMarginPx = (verticalMarginPx + 24).coerceAtMost(900)
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
         })
-        styleRow.addView(styleInner)
-        page2Layout.addView(styleRow)
+        page2Layout.addView(posLine)
 
         page3Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -546,21 +589,39 @@ class MainActivity : AppCompatActivity() {
         text = title
         setTextColor(Color.parseColor("#93C5FD"))
         textSize = 11f
-        setPadding(0, dp(4), 0, dp(2))
+        setPadding(0, dp(2), 0, dp(2))
         setOnClickListener {
             resetAutoCloseTimer()
             onReset()
         }
     }
 
-    private fun resettableChipLabel(title: String, onReset: () -> Unit): TextView = TextView(this).apply {
+    private fun resettableWeightLabel(title: String, onReset: () -> Unit): TextView = TextView(this).apply {
         text = title
         setTextColor(Color.parseColor("#93C5FD"))
         textSize = 11f
-        setPadding(dp(4), dp(4), dp(8), dp(4))
+        gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+            marginEnd = dp(4)
+        }
         setOnClickListener {
             resetAutoCloseTimer()
             onReset()
+        }
+    }
+
+    private fun weightedMiniBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 11f
+        minimumWidth = 0
+        minimumHeight = 0
+        setPadding(dp(4), dp(6), dp(4), dp(6))
+        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(3)
+        }
+        setOnClickListener {
+            resetAutoCloseTimer()
+            onClick()
         }
     }
 
@@ -606,13 +667,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onWebTrackContentLoaded(content: String) {
+            val cb = webTrackFetchCallback
+            webTrackFetchCallback = null
+            cb?.invoke(content)
+        }
+
+        // 첫째 & 둘째: 한글 검색어(사전 매칭 + AI 번역)를 영어로 변환해 즉시 원터치 검색
+        @JavascriptInterface
         fun onKoreanSearchSubmitted(koreanText: String) {
             val trimmed = koreanText.trim()
             if (trimmed.isEmpty() || !containsKorean(trimmed)) return
 
             mainHandler.post {
-                val mapped = koToEnTitles[trimmed]
-                    ?: koToEnTitles.entries.firstOrNull { trimmed.contains(it.key) }?.value
+                val mapped = lookupEnglishTitle(trimmed)
                 if (!mapped.isNullOrBlank()) {
                     applyEnglishSearchToWeb(mapped)
                     toast("영제 변환 검색: $mapped")
@@ -622,7 +690,7 @@ class MainActivity : AppCompatActivity() {
                 val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
                 if (apiKey.isNotBlank()) {
                     CoroutineScope(Dispatchers.IO).launch {
-                        val prompt = "다음 한국어 애니메이션 제목의 대표 영문 제목만 한 줄로 출력하세요(설명/따옴표 금지): $trimmed"
+                        val prompt = "다음 한국어 애니메이션 제목(연재작/완결작/신작 포함)의 영문 제목(MAL/AniList 기준)만 한 줄로 출력하세요(설명/따옴표/번호 금지): $trimmed"
                         val converted = callGeminiWithFallback(
                             apiKey,
                             listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"),
@@ -641,6 +709,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun lookupEnglishTitle(koreanText: String): String? {
+        koToEnTitles[koreanText]?.let { return it }
+        koToEnTitles.entries.firstOrNull { koreanText.contains(it.key) || it.key.contains(koreanText) }?.let {
+            return it.value
+        }
+        return null
+    }
+
     private fun containsKorean(text: String): Boolean =
         text.any { it.code in 0xAC00..0xD7A3 || it.code in 0x3131..0x318E }
 
@@ -653,16 +729,18 @@ class MainActivity : AppCompatActivity() {
                 const searchInput = inputs.find(el => /search|anime|query|q/i.test((el.placeholder || '') + (el.name || '') + (el.id || ''))) || inputs[0];
                 if (!searchInput) return;
                 searchInput.dataset.koConverted = '1';
+                searchInput.dataset.lastConvertedKo = target;
                 const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
                 if (setter) setter.call(searchInput, target);
                 else searchInput.value = target;
                 searchInput.dispatchEvent(new Event('input', { bubbles: true }));
                 searchInput.dispatchEvent(new Event('change', { bubbles: true }));
                 searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                searchInput.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                 searchInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                 const form = searchInput.closest('form');
                 if (form) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-                setTimeout(() => { delete searchInput.dataset.koConverted; }, 800);
+                setTimeout(() => { delete searchInput.dataset.koConverted; }, 900);
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
@@ -777,6 +855,14 @@ class MainActivity : AppCompatActivity() {
     private fun injectAllFramesHook(view: WebView?) {
         val js = """
             (function() {
+                function triggerKoConversion(inp) {
+                    if (!inp || inp.dataset.koConverted) return;
+                    const val = (inp.value || '').trim();
+                    if (/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(val) && inp.dataset.lastConvertedKo !== val && window.ReAnimeBridge) {
+                        window.ReAnimeBridge.onKoreanSearchSubmitted(val);
+                    }
+                }
+
                 function bindSearchHooks(doc) {
                     if (!doc) return;
                     const inputs = Array.from(doc.querySelectorAll('input[type="search"], input[type="text"], input:not([type])'));
@@ -784,12 +870,17 @@ class MainActivity : AppCompatActivity() {
                         if (inp.dataset.reanimeSearchBound) return;
                         inp.dataset.reanimeSearchBound = '1';
                         inp.addEventListener('keydown', function(e) {
-                            if ((e.key === 'Enter' || e.keyCode === 13) && !inp.dataset.koConverted) {
-                                const val = (inp.value || '').trim();
-                                if (/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(val) && window.ReAnimeBridge) {
-                                    window.ReAnimeBridge.onKoreanSearchSubmitted(val);
-                                }
+                            if (e.key === 'Enter' || e.keyCode === 13) {
+                                triggerKoConversion(inp);
                             }
+                        }, true);
+                        inp.addEventListener('change', function() {
+                            triggerKoConversion(inp);
+                        }, true);
+                        let typingTimer = null;
+                        inp.addEventListener('input', function() {
+                            clearTimeout(typingTimer);
+                            typingTimer = setTimeout(() => triggerKoConversion(inp), 600);
                         }, true);
                     });
                 }
@@ -1094,6 +1185,7 @@ class MainActivity : AppCompatActivity() {
         return engTitle.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
+    // 셋째: WebView 내부 fetch + 네이티브 HttpURLConnection 이중 경로로 자체 영어자막을 확보해 AI 번역
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
@@ -1105,7 +1197,7 @@ class MainActivity : AppCompatActivity() {
         setTranslationProgress(0)
         translateJob = CoroutineScope(Dispatchers.IO).launch {
             withContext(Dispatchers.Main) {
-                statusTextView.text = "자체 영어자막 트랙 추출 중..."
+                statusTextView.text = "자체 영어자막 로드 중..."
             }
 
             val urls = capturedTrackUrls.keys.toList()
@@ -1113,43 +1205,148 @@ class MainActivity : AppCompatActivity() {
                 ?: urls.firstOrNull { it.lowercase().endsWith(".vtt") || it.lowercase().endsWith(".srt") }
                 ?: urls.firstOrNull()
 
-            if (englishUrl == null) {
+            var rawSubText = ""
+            if (englishUrl != null) {
+                rawSubText = fetchTrackViaWebView(englishUrl)
+                if (rawSubText.isBlank()) {
+                    rawSubText = fetchTrackViaHttp(englishUrl)
+                }
+            }
+
+            if (rawSubText.isBlank()) {
+                rawSubText = extractActiveCuesFromWebViewTracks()
+            }
+
+            if (rawSubText.isBlank()) {
                 withContext(Dispatchers.Main) {
-                    toast("자체 영어자막을 아직 못 잡았습니다. 영상을 재생한 뒤 다시 눌러주세요.")
+                    toast("자체 영어자막 본문을 가져오지 못했습니다. 영상 자막이 켜진 상태에서 다시 눌러주세요.")
                 }
                 return@launch
             }
 
-            try {
-                val conn = URL(englishUrl).openConnection() as HttpURLConnection
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                conn.setRequestProperty("Referer", baseUrl)
-                conn.connectTimeout = 10000
-                conn.readTimeout = 15000
-                val rawSubText = conn.inputStream.bufferedReader().readText()
-                conn.disconnect()
+            val extracted = if (englishUrl?.lowercase()?.endsWith(".ass") == true) {
+                parseAss(rawSubText)
+            } else {
+                parseSrtOrVtt(rawSubText)
+            }
 
-                val extracted = if (englishUrl.lowercase().endsWith(".ass")) {
-                    parseAss(rawSubText)
-                } else {
-                    parseSrtOrVtt(rawSubText)
-                }
-
-                if (extracted.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        toast("영어자막 줄을 파싱하지 못했습니다.")
-                    }
-                    return@launch
-                }
-
-                translateCuesWithGemini(apiKey, extracted)
-            } catch (e: Exception) {
+            if (extracted.isEmpty()) {
                 withContext(Dispatchers.Main) {
-                    toast("영어자막 로드 실패: ${e.message}")
+                    toast("영어자막 줄을 파싱하지 못했습니다.")
+                }
+                return@launch
+            }
+
+            translateCuesWithGemini(apiKey, extracted)
+        }
+    }
+
+    private suspend fun fetchTrackViaWebView(targetUrl: String): String =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                webTrackFetchCallback = { result ->
+                    if (cont.isActive) cont.resume(result)
+                }
+                val safeUrl = JSONObject.quote(targetUrl)
+                val js = """
+                    (async function() {
+                        const u = $safeUrl;
+                        async function tryFetch(url) {
+                            try {
+                                const r = await fetch(url, { credentials: 'include' });
+                                if (r.ok) return await r.text();
+                            } catch (e) {}
+                            return '';
+                        }
+                        let txt = await tryFetch(u);
+                        if (!txt) {
+                            const iframes = Array.from(document.querySelectorAll('iframe'));
+                            for (const f of iframes) {
+                                try {
+                                    if (f.contentWindow && f.contentWindow.fetch) {
+                                        const r = await f.contentWindow.fetch(u);
+                                        if (r.ok) { txt = await r.text(); break; }
+                                    }
+                                } catch (e) {}
+                            }
+                        }
+                        if (window.ReAnimeBridge) {
+                            window.ReAnimeBridge.onWebTrackContentLoaded(txt || '');
+                        }
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(js, null)
+            }
+        }
+
+    private fun fetchTrackViaHttp(targetUrl: String): String {
+        return try {
+            val conn = URL(targetUrl).openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            conn.setRequestProperty("Referer", "https://fembucket.cc/")
+            conn.setRequestProperty("Origin", "https://fembucket.cc")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 10000
+            val text = if (conn.responseCode == 200) {
+                conn.inputStream.bufferedReader().readText()
+            } else {
+                ""
+            }
+            conn.disconnect()
+            text
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private suspend fun extractActiveCuesFromWebViewTracks(): String =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val js = """
+                    (function() {
+                        const out = [];
+                        function collectFromDoc(doc) {
+                            if (!doc) return;
+                            doc.querySelectorAll('video').forEach(v => {
+                                if (!v.textTracks) return;
+                                for (let i = 0; i < v.textTracks.length; i++) {
+                                    const tr = v.textTracks[i];
+                                    if (tr.cues && tr.cues.length > 0) {
+                                        for (let j = 0; j < tr.cues.length; j++) {
+                                            const c = tr.cues[j];
+                                            const s = Math.max(0, Math.round((c.startTime || 0) * 1000));
+                                            const e = Math.max(s + 500, Math.round((c.endTime || 0) * 1000));
+                                            const fmt = ms => {
+                                                const h = String(Math.floor(ms / 3600000)).padStart(2, '0');
+                                                const m = String(Math.floor((ms % 3600000) / 60000)).padStart(2, '0');
+                                                const sec = String(Math.floor((ms % 60000) / 1000)).padStart(2, '0');
+                                                const milli = String(ms % 1000).padStart(3, '0');
+                                                return h + ':' + m + ':' + sec + ',' + milli;
+                                            };
+                                            out.push(fmt(s) + ' --> ' + fmt(e) + '\n' + (c.text || '').trim());
+                                        }
+                                        return;
+                                    }
+                                }
+                            });
+                            doc.querySelectorAll('iframe').forEach(f => {
+                                try { collectFromDoc(f.contentDocument); } catch (e) {}
+                            });
+                        }
+                        collectFromDoc(document);
+                        return out.join('\n\n');
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(js) { raw ->
+                    val cleaned = raw?.trim('"')
+                        ?.replace("\\n", "\n")
+                        ?.replace("\\\"", "\"")
+                        ?.replace("\\\\", "\\")
+                        .orEmpty()
+                    if (cont.isActive) cont.resume(cleaned)
                 }
             }
         }
-    }
 
     private suspend fun translateCuesWithGemini(apiKey: String, sourceCues: List<SubtitleCue>) {
         val translatedAll = mutableListOf<SubtitleCue>()
