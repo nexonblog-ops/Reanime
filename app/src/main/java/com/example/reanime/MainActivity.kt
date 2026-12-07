@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -246,23 +247,43 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            window.attributes.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        try {
+            supportActionBar?.hide()
+        } catch (_: Exception) {
         }
 
-        loadSavedSettings()
-        buildUi()
-        setupWebView()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                window.attributes.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            } catch (_: Exception) {
+            }
+        }
 
-        webView.loadUrl(baseUrl)
-        mainHandler.post(tickRunnable)
+        try {
+            loadSavedSettings()
+            buildUi()
+            setupWebView()
+            webView.loadUrl(baseUrl)
+            mainHandler.post(tickRunnable)
+        } catch (e: Throwable) {
+            val fallback = TextView(this).apply {
+                text = "초기화 오류: ${e.javaClass.simpleName}: ${e.message}"
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.BLACK)
+                setPadding(32, 80, 32, 32)
+                textSize = 14f
+            }
+            setContentView(fallback)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val landscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE || isFullscreenMode
-        applySubtitleMarginForState(landscape)
+        if (::subtitleTextView.isInitialized) {
+            applySubtitleMarginForState(landscape)
+        }
     }
 
     override fun onDestroy() {
@@ -272,8 +293,10 @@ class MainActivity : AppCompatActivity() {
         translateJob?.cancel()
     }
 
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).roundToInt()
+    private fun dp(value: Int): Int {
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        return (value * density).roundToInt()
+    }
 
     private fun currentVerticalMarginPx(landscapeOrFullscreen: Boolean): Int =
         if (landscapeOrFullscreen) landscapeMarginPx else portraitMarginPx
@@ -310,9 +333,13 @@ class MainActivity : AppCompatActivity() {
         lastVideoTimeUpdateElapsedMs = 0L
         fallbackWallStartMs = -1L
         fallbackCueStartMs = 0L
-        subtitleTextView.text = ""
-        subtitleTextView.visibility = View.GONE
-        setTranslationProgress(0)
+        if (::subtitleTextView.isInitialized) {
+            subtitleTextView.text = ""
+            subtitleTextView.visibility = View.GONE
+        }
+        if (::progressBar.isInitialized) {
+            setTranslationProgress(0)
+        }
         if (::anissiaQueryInput.isInitialized) {
             anissiaQueryInput.setText(cleanEnglishAnimeTitle(newTitle))
         }
@@ -343,7 +370,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun resetAutoCloseTimer() {
         mainHandler.removeCallbacks(autoCloseRunnable)
-        if (panelContainer.visibility == View.VISIBLE && autoCloseEnabled && !isBusyWork) {
+        if (::panelContainer.isInitialized && panelContainer.visibility == View.VISIBLE && autoCloseEnabled && !isBusyWork) {
             mainHandler.postDelayed(autoCloseRunnable, autoCloseSeconds * 1000L)
         }
     }
@@ -392,6 +419,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun suppressEmbeddedSubtitlesInWebView() {
+        if (!::webView.isInitialized) return
         val js = """
             (function() {
                 function hideInDoc(doc) {
@@ -447,8 +475,11 @@ class MainActivity : AppCompatActivity() {
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setShadowLayer(8f, 0f, 0f, Color.BLACK)
-            setBackgroundColor(Color.parseColor("#C8000000"))
-            setPadding(18, 5, 18, 5)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#C8000000"))
+                cornerRadius = dp(6).toFloat()
+            }
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -461,8 +492,8 @@ class MainActivity : AppCompatActivity() {
             Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply {
             topMargin = portraitMarginPx
-            leftMargin = 20
-            rightMargin = 20
+            leftMargin = dp(12)
+            rightMargin = dp(12)
         }
         rootLayout.addView(subtitleTextView, subParams)
 
@@ -899,6 +930,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applySubtitleMarginForState(landscapeOrFullscreen: Boolean) {
+        if (!::subtitleTextView.isInitialized) return
         val params = subtitleTextView.layoutParams as FrameLayout.LayoutParams
         if (landscapeOrFullscreen) {
             params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
@@ -913,6 +945,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshStatusLabel() {
+        if (!::statusTextView.isInitialized) return
         val activePx = currentVerticalMarginPx(isFullscreenMode)
         statusTextView.text =
             "싱크 ${String.format("%+.1fs", syncOffsetSec)} | ${fontSizeSp.toInt()}sp | ${activePx}px | 자막 ${cues.size}줄"
@@ -2226,6 +2259,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSubtitleAtCurrentTime() {
+        if (!::subtitleTextView.isInitialized) return
         if (hideEmbeddedSubsEnabled) {
             suppressEmbeddedSubtitlesInWebView()
         }
@@ -2277,11 +2311,11 @@ class MainActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (panelContainer.visibility == View.VISIBLE) {
+        if (::panelContainer.isInitialized && panelContainer.visibility == View.VISIBLE) {
             closePanel()
         } else if (customView != null) {
             webView.webChromeClient?.onHideCustomView()
-        } else if (webView.canGoBack()) {
+        } else if (::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
         } else {
             super.onBackPressed()
