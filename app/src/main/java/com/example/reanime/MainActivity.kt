@@ -26,6 +26,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -67,8 +68,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleBtn: Button
     private lateinit var panelContainer: LinearLayout
     private lateinit var statusTextView: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var progressPercentText: TextView
+    private lateinit var autoCloseLabel: TextView
     private lateinit var apiKeyInput: EditText
-    private lateinit var anissiaQueryInput: EditText
 
     private lateinit var page1Layout: LinearLayout
     private lateinit var page2Layout: LinearLayout
@@ -84,13 +87,13 @@ class MainActivity : AppCompatActivity() {
     private var syncOffsetSec: Double = 0.0
     private var fontSizeSp: Float = 18f
     private var verticalMarginPx: Int = 120
+    private var autoCloseSeconds: Int = 3 // 기본 3초, 3~10초 조절 가능
 
     private var cues: List<SubtitleCue> = emptyList()
     private var currentTitle: String = ""
     private var currentEpisodeNum: Int = 1
     private var translateJob: Job? = null
 
-    // iframe 내부 플레이어가 네트워크로 불러오는 .vtt/.srt 자막 URL 및 본문 자동 수집 저장소
     private val capturedTrackUrls = ConcurrentHashMap<String, Long>()
     @Volatile
     private var iframeVideoTimeMs: Long = -1L
@@ -103,9 +106,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // 여덟째: 하단 레이아웃 자동 닫힘 Runnable
+    private val autoCloseRunnable = Runnable {
+        closePanel()
+    }
+
     private val prefs by lazy {
         getSharedPreferences("reanime_prefs", Context.MODE_PRIVATE)
     }
+
+    // 첫째: 한글 제목 -> 영제 즉시 변환 사전
+    private val koToEnTitles = mapOf(
+        "진격의 거인" to "Attack on Titan",
+        "나루토" to "Naruto",
+        "원피스" to "One Piece",
+        "블랙클로버" to "Black Clover",
+        "블랙 클로버" to "Black Clover",
+        "전생했더니 슬라임이었던 건에 대하여" to "That Time I Got Reincarnated as a Slime",
+        "전생슬" to "That Time I Got Reincarnated as a Slime",
+        "호텔 인휴먼즈" to "Hotel Inhumans",
+        "야생의 라스트 보스가 나타났다" to "A Wild Last Boss Appeared",
+        "반에서 두 번째로 귀여운 여자애와 친구가 되었다" to "I Became Friends with the Second Cutest Girl in My Class",
+        "나 혼자만 레벨업" to "Solo Leveling",
+        "주술회전" to "Jujutsu Kaisen",
+        "최애의 아이" to "Oshi no Ko",
+        "귀멸의 칼날" to "Demon Slayer"
+    )
 
     private val adKeywords = listOf(
         "doubleclick", "googlesyndication", "adservice", "popads", "popcash",
@@ -117,6 +143,7 @@ class MainActivity : AppCompatActivity() {
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        resetAutoCloseTimer()
         uri?.let { handlePickedSubtitleFile(it) }
     }
 
@@ -139,6 +166,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacks(tickRunnable)
+        mainHandler.removeCallbacks(autoCloseRunnable)
         translateJob?.cancel()
     }
 
@@ -149,6 +177,7 @@ class MainActivity : AppCompatActivity() {
         syncOffsetSec = prefs.getFloat("sync_sec", 0f).toDouble()
         fontSizeSp = prefs.getFloat("font_sp", 18f)
         verticalMarginPx = prefs.getInt("pos_y_px", 120)
+        autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
     }
 
     private fun saveSettings() {
@@ -156,7 +185,34 @@ class MainActivity : AppCompatActivity() {
             .putFloat("sync_sec", syncOffsetSec.toFloat())
             .putFloat("font_sp", fontSizeSp)
             .putInt("pos_y_px", verticalMarginPx)
+            .putInt("auto_close_sec", autoCloseSeconds)
             .apply()
+    }
+
+    // 일곱째 & 여덟째: 패널 열기/닫기 및 자동 닫힘 타이머 제어
+    private fun openPanel() {
+        panelContainer.visibility = View.VISIBLE
+        toggleBtn.visibility = View.GONE
+        resetAutoCloseTimer()
+    }
+
+    private fun closePanel() {
+        mainHandler.removeCallbacks(autoCloseRunnable)
+        panelContainer.visibility = View.GONE
+        toggleBtn.visibility = View.VISIBLE
+    }
+
+    private fun resetAutoCloseTimer() {
+        mainHandler.removeCallbacks(autoCloseRunnable)
+        if (panelContainer.visibility == View.VISIBLE) {
+            mainHandler.postDelayed(autoCloseRunnable, autoCloseSeconds * 1000L)
+        }
+    }
+
+    private fun setTranslationProgress(percent: Int) {
+        val clamped = percent.coerceIn(0, 100)
+        progressBar.progress = clamped
+        progressPercentText.text = "$clamped%"
     }
 
     private fun buildUi() {
@@ -194,21 +250,16 @@ class MainActivity : AppCompatActivity() {
         }
         rootLayout.addView(subtitleTextView, subParams)
 
-        // 둘째 & 셋째 요구사항: 축소/전체화면에 따라 위치와 크기가 바뀌는 + 버튼
         toggleBtn = Button(this).apply {
             text = "+"
             setPadding(0, 0, 0, 0)
             minimumWidth = 0
             minimumHeight = 0
-            setOnClickListener {
-                panelContainer.visibility =
-                    if (panelContainer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
+            setOnClickListener { openPanel() }
         }
         rootLayout.addView(toggleBtn)
-        applyToggleButtonStyle(fullscreen = false)
+        applyToggleButtonStyle(fullscreen = isFullscreenMode)
 
-        // 첫째 요구사항: 1. 자막 / 2. 싱크·화면 / 3. API 3페이지 분리 레이아웃
         panelContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -216,7 +267,6 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(10), dp(12), dp(14))
         }
 
-        // 상단 상태바 + 닫기
         val topHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -233,81 +283,109 @@ class MainActivity : AppCompatActivity() {
             minimumWidth = 0
             minimumHeight = 0
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { panelContainer.visibility = View.GONE }
+            setOnClickListener { closePanel() }
         }
         topHeader.addView(statusTextView)
         topHeader.addView(closePanelBtn)
         panelContainer.addView(topHeader)
 
-        // 1 · 2 · 3 페이지 전환 탭 바
+        // 넷째: AI번역 % 게이지 바
+        val gaugeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(0, dp(10), 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        progressPercentText = TextView(this).apply {
+            text = "0%"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+        }
+        gaugeRow.addView(progressBar)
+        gaugeRow.addView(progressPercentText)
+        panelContainer.addView(gaugeRow)
+
         val tabBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(6))
+            setPadding(0, dp(2), 0, dp(6))
         }
         tab1Btn = tabButton("1. 자막") { selectPage(1) }
         tab2Btn = tabButton("2. 싱크/화면") { selectPage(2) }
-        tab3Btn = tabButton("3. API 설정") { selectPage(3) }
+        tab3Btn = tabButton("3. API/자동닫힘") { selectPage(3) }
         tabBar.addView(tab1Btn)
         tabBar.addView(tab2Btn)
         tabBar.addView(tab3Btn)
         panelContainer.addView(tabBar)
 
-        // [1페이지] 자막 파일 업로드 / 애니시아 자동 자막 / AI 번역 / 자막 끄기
+        // [1페이지] 넷째(애니시아 검색창 제거), 셋째("AI번역"), 둘째/다섯째 기능
         page1Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        anissiaQueryInput = EditText(this).apply {
-            hint = "애니시아 검색어 (비워두면 자동 제목 변환 검색)"
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            textSize = 12f
-        }
-        page1Layout.addView(anissiaQueryInput)
-
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row1.addView(weightedBtn("자막(.ass/.srt/.zip)") {
+            resetAutoCloseTimer()
             filePicker.launch(arrayOf("*/*"))
         })
         row1.addView(weightedBtn("애니시아 자동자막") {
+            resetAutoCloseTimer()
             fetchSubtitleFromAnissia()
         })
         page1Layout.addView(row1)
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(weightedBtn("AI 번역 (영/일 → 한)") {
+        row2.addView(weightedBtn("AI번역") {
+            resetAutoCloseTimer()
             startGeminiFallbackTranslation()
         })
         row2.addView(weightedBtn("자막 끄기") {
+            resetAutoCloseTimer()
             cues = emptyList()
             subtitleTextView.text = ""
             subtitleTextView.visibility = View.GONE
+            setTranslationProgress(0)
             refreshStatusLabel()
         })
         page1Layout.addView(row2)
 
-        // [2페이지] 싱크(-1.0s, -0.1s, +0.1s, +1.0s, 초기화) / 폰트 크기 / 위치 / 초기화
+        // [2페이지] 여섯째: 초기화 버튼 제거, 라벨(싱크 조절 / 폰트 크기 / 자막 위치) 터치 시 개별 초기화
         page2Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        page2Layout.addView(sectionLabel("싱크 조절"))
+        page2Layout.addView(resettableLabel("싱크 조절 (눌러서 초기화)") {
+            syncOffsetSec = 0.0
+            saveSettings()
+            refreshStatusLabel()
+            toast("싱크가 0.0s로 초기화되었습니다.")
+        })
         val syncScroll = HorizontalScrollView(this)
         val syncRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         syncRow.addView(miniBtn("-1.0s") { adjustSync(-1.0) })
         syncRow.addView(miniBtn("-0.1s") { adjustSync(-0.1) })
         syncRow.addView(miniBtn("+0.1s") { adjustSync(0.1) })
         syncRow.addView(miniBtn("+1.0s") { adjustSync(1.0) })
-        syncRow.addView(miniBtn("싱크 초기화") {
-            syncOffsetSec = 0.0
-            saveSettings()
-            refreshStatusLabel()
-        })
         syncScroll.addView(syncRow)
         page2Layout.addView(syncScroll)
 
-        page2Layout.addView(sectionLabel("폰트 크기 & 위치"))
         val styleRow = HorizontalScrollView(this)
-        val styleInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val styleInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        styleInner.addView(resettableChipLabel("폰트 크기(초기화)") {
+            fontSizeSp = 18f
+            subtitleTextView.textSize = fontSizeSp
+            saveSettings()
+            refreshStatusLabel()
+            toast("폰트 크기가 초기화되었습니다.")
+        })
         styleInner.addView(miniBtn("폰트(-)") {
             fontSizeSp = (fontSizeSp - 2f).coerceAtLeast(10f)
             subtitleTextView.textSize = fontSizeSp
@@ -320,11 +398,12 @@ class MainActivity : AppCompatActivity() {
             saveSettings()
             refreshStatusLabel()
         })
-        styleInner.addView(miniBtn("폰트 초기화") {
-            fontSizeSp = 18f
-            subtitleTextView.textSize = fontSizeSp
+        styleInner.addView(resettableChipLabel("자막 위치(초기화)") {
+            verticalMarginPx = 120
+            applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
+            toast("자막 위치가 초기화되었습니다.")
         })
         styleInner.addView(miniBtn("위치(▲)") {
             verticalMarginPx = (verticalMarginPx - 24).coerceAtLeast(16)
@@ -338,16 +417,10 @@ class MainActivity : AppCompatActivity() {
             saveSettings()
             refreshStatusLabel()
         })
-        styleInner.addView(miniBtn("위치 초기화") {
-            verticalMarginPx = 120
-            applySubtitleMargin()
-            saveSettings()
-            refreshStatusLabel()
-        })
         styleRow.addView(styleInner)
         page2Layout.addView(styleRow)
 
-        // [3페이지] Gemini API 키 설정 및 저장
+        // [3페이지] Gemini API 키 + 여덟째(자동 닫힘 3~10초 조절)
         page3Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -362,12 +435,36 @@ class MainActivity : AppCompatActivity() {
         val saveApiBtn = Button(this).apply {
             text = "API 키 저장"
             setOnClickListener {
+                resetAutoCloseTimer()
                 prefs.edit().putString("gemini_api_key", apiKeyInput.text.toString().trim()).apply()
                 toast("Gemini API 키가 저장되었습니다.")
             }
         }
         page3Layout.addView(apiKeyInput)
         page3Layout.addView(saveApiBtn)
+
+        autoCloseLabel = TextView(this).apply {
+            text = "자동 닫힘 유지시간: ${autoCloseSeconds}초 (3~10초)"
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            setPadding(0, dp(6), 0, dp(2))
+        }
+        page3Layout.addView(autoCloseLabel)
+
+        val timerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        timerRow.addView(miniBtn("-1초") {
+            autoCloseSeconds = (autoCloseSeconds - 1).coerceIn(3, 10)
+            saveSettings()
+            autoCloseLabel.text = "자동 닫힘 유지시간: ${autoCloseSeconds}초 (3~10초)"
+            resetAutoCloseTimer()
+        })
+        timerRow.addView(miniBtn("+1초") {
+            autoCloseSeconds = (autoCloseSeconds + 1).coerceIn(3, 10)
+            saveSettings()
+            autoCloseLabel.text = "자동 닫힘 유지시간: ${autoCloseSeconds}초 (3~10초)"
+            resetAutoCloseTimer()
+        })
+        page3Layout.addView(timerRow)
 
         panelContainer.addView(page1Layout)
         panelContainer.addView(page2Layout)
@@ -390,7 +487,6 @@ class MainActivity : AppCompatActivity() {
     private fun applyToggleButtonStyle(fullscreen: Boolean) {
         isFullscreenMode = fullscreen
         if (fullscreen) {
-            // 셋째 요구사항: 전체화면일 때 시청 방해 안 되도록 테두리 없는 초소형(32dp) 반투명 버튼
             toggleBtn.textSize = 13f
             toggleBtn.setBackgroundColor(Color.parseColor("#44000000"))
             toggleBtn.setTextColor(Color.parseColor("#CCFFFFFF"))
@@ -405,7 +501,6 @@ class MainActivity : AppCompatActivity() {
                 rightMargin = dp(10)
             }
         } else {
-            // 둘째 요구사항: 축소화면일 때 하단 SETTINGS 탭 바로 앞을 피해서 한 칸 위로(bottomMargin 74dp) 배치
             toggleBtn.textSize = 16f
             toggleBtn.setBackgroundColor(Color.parseColor("#D9222222"))
             toggleBtn.setTextColor(Color.WHITE)
@@ -418,9 +513,13 @@ class MainActivity : AppCompatActivity() {
                 rightMargin = dp(14)
             }
         }
+        if (panelContainer.visibility == View.VISIBLE) {
+            toggleBtn.visibility = View.GONE
+        }
     }
 
     private fun selectPage(page: Int) {
+        resetAutoCloseTimer()
         page1Layout.visibility = if (page == 1) View.VISIBLE else View.GONE
         page2Layout.visibility = if (page == 2) View.VISIBLE else View.GONE
         page3Layout.visibility = if (page == 3) View.VISIBLE else View.GONE
@@ -451,17 +550,35 @@ class MainActivity : AppCompatActivity() {
         setOnClickListener { onClick() }
     }
 
-    private fun sectionLabel(title: String): TextView = TextView(this).apply {
+    private fun resettableLabel(title: String, onReset: () -> Unit): TextView = TextView(this).apply {
         text = title
-        setTextColor(Color.WHITE)
+        setTextColor(Color.parseColor("#93C5FD"))
         textSize = 11f
-        setPadding(0, dp(6), 0, dp(2))
+        setPadding(0, dp(4), 0, dp(2))
+        setOnClickListener {
+            resetAutoCloseTimer()
+            onReset()
+        }
+    }
+
+    private fun resettableChipLabel(title: String, onReset: () -> Unit): TextView = TextView(this).apply {
+        text = title
+        setTextColor(Color.parseColor("#93C5FD"))
+        textSize = 11f
+        setPadding(dp(4), dp(4), dp(8), dp(4))
+        setOnClickListener {
+            resetAutoCloseTimer()
+            onReset()
+        }
     }
 
     private fun miniBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
         text = label
         textSize = 11f
-        setOnClickListener { onClick() }
+        setOnClickListener {
+            resetAutoCloseTimer()
+            onClick()
+        }
     }
 
     private fun adjustSync(deltaSec: Double) {
@@ -495,6 +612,69 @@ class MainActivity : AppCompatActivity() {
                 capturedTrackUrls[url] = System.currentTimeMillis()
             }
         }
+
+        // 첫째: 검색창에서 한글 입력 시 영문 제목으로 원터치 변환 및 검색 실행
+        @JavascriptInterface
+        fun onKoreanSearchSubmitted(koreanText: String) {
+            val trimmed = koreanText.trim()
+            if (trimmed.isEmpty() || !containsKorean(trimmed)) return
+
+            mainHandler.post {
+                val mapped = koToEnTitles[trimmed]
+                    ?: koToEnTitles.entries.firstOrNull { trimmed.contains(it.key) }?.value
+                if (!mapped.isNullOrBlank()) {
+                    applyEnglishSearchToWeb(mapped)
+                    toast("영제 변환 검색: $mapped")
+                    return@post
+                }
+
+                val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
+                if (apiKey.isNotBlank()) {
+                    CoroutineScope(Dispatchers.IO).launch {
+                        val prompt = "다음 한국어 애니메이션 제목의 대표 영문 제목만 한 줄로 출력하세요(설명/따옴표 금지): $trimmed"
+                        val converted = callGeminiWithFallback(
+                            apiKey,
+                            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"),
+                            prompt
+                        )?.lines()?.firstOrNull()?.trim()
+
+                        withContext(Dispatchers.Main) {
+                            if (!converted.isNullOrBlank()) {
+                                applyEnglishSearchToWeb(converted)
+                                toast("영제 변환 검색: $converted")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun containsKorean(text: String): Boolean =
+        text.any { it.code in 0xAC00..0xD7A3 || it.code in 0x3131..0x318E }
+
+    private fun applyEnglishSearchToWeb(englishTitle: String) {
+        val safeTitle = JSONObject.quote(englishTitle)
+        val js = """
+            (function() {
+                const target = $safeTitle;
+                const inputs = Array.from(document.querySelectorAll('input[type="search"], input[type="text"], input:not([type])'));
+                const searchInput = inputs.find(el => /search|anime|query|q/i.test((el.placeholder || '') + (el.name || '') + (el.id || ''))) || inputs[0];
+                if (!searchInput) return;
+                searchInput.dataset.koConverted = '1';
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(searchInput, target);
+                else searchInput.value = target;
+                searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+                searchInput.dispatchEvent(new Event('change', { bubbles: true }));
+                searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                searchInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                const form = searchInput.closest('form');
+                if (form) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                setTimeout(() => { delete searchInput.dataset.koConverted; }, 800);
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
     }
 
     private fun setupWebView() {
@@ -552,7 +732,6 @@ class MainActivity : AppCompatActivity() {
                         ByteArrayInputStream(ByteArray(0))
                     )
                 }
-                // iframe 플레이어가 요청하는 .vtt / .srt / subtitle 네트워크 URL을 자동 포착
                 val lower = url.lowercase()
                 if (lower.contains(".vtt") || lower.contains(".srt") || lower.contains("subtitle") || lower.contains("caption")) {
                     capturedTrackUrls[url] = System.currentTimeMillis()
@@ -604,12 +783,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 동일 출처 iframe까지 재귀 탐색하여 video 재생 시간 및 track URL 수집
     private fun injectAllFramesHook(view: WebView?) {
         val js = """
             (function() {
+                function bindSearchHooks(doc) {
+                    if (!doc) return;
+                    const inputs = Array.from(doc.querySelectorAll('input[type="search"], input[type="text"], input:not([type])'));
+                    inputs.forEach(inp => {
+                        if (inp.dataset.reanimeSearchBound) return;
+                        inp.dataset.reanimeSearchBound = '1';
+                        inp.addEventListener('keydown', function(e) {
+                            if ((e.key === 'Enter' || e.keyCode === 13) && !inp.dataset.koConverted) {
+                                const val = (inp.value || '').trim();
+                                if (/[ㄱ-ㅎㅏ-ㅣ가-힣]/.test(val) && window.ReAnimeBridge) {
+                                    window.ReAnimeBridge.onKoreanSearchSubmitted(val);
+                                }
+                            }
+                        }, true);
+                    });
+                }
+
                 function scanDoc(doc) {
                     if (!doc) return;
+                    bindSearchHooks(doc);
                     const v = doc.querySelector('video');
                     if (v && window.ReAnimeBridge) {
                         window.ReAnimeBridge.onVideoTime(Math.round((v.currentTime || 0) * 1000));
@@ -623,9 +819,10 @@ class MainActivity : AppCompatActivity() {
                         try { scanDoc(f.contentDocument); } catch (e) {}
                     });
                 }
+
                 if (!window.__reanimeHooked) {
                     window.__reanimeHooked = true;
-                    setInterval(() => scanDoc(document), 200);
+                    setInterval(() => scanDoc(document), 250);
                 }
                 scanDoc(document);
             })();
@@ -636,13 +833,9 @@ class MainActivity : AppCompatActivity() {
     private fun extractAnimeMetaFromPage(view: WebView?) {
         val js = """
             (function() {
-                const crumbs = Array.from(document.querySelectorAll('nav a, .breadcrumb a, h1, h2'))
-                    .map(el => (el.innerText || '').trim())
-                    .filter(Boolean);
                 const epMatch = document.body.innerText.match(/Episode\s*(\d+)/i);
                 return JSON.stringify({
                     title: document.title || '',
-                    crumbs: crumbs,
                     ep: epMatch ? parseInt(epMatch[1], 10) : 1
                 });
             })();
@@ -684,7 +877,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // .ass / .srt / .zip(압축 해제 없이 스트림 파싱) 자막 파일 로드
     private fun handlePickedSubtitleFile(uri: Uri) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
@@ -730,7 +922,6 @@ class MainActivity : AppCompatActivity() {
         return emptyList()
     }
 
-    // SRT 및 WebVTT(.vtt) 공통 파서
     private fun parseSrtOrVtt(raw: String): List<SubtitleCue> {
         val result = mutableListOf<SubtitleCue>()
         val blocks = raw.replace("\r\n", "\n").split("\n\n")
@@ -794,39 +985,31 @@ class MainActivity : AppCompatActivity() {
     private fun toMs(h: Long, m: Long, s: Long, ms: Long): Long =
         ((h * 3600) + (m * 60) + s) * 1000 + ms
 
-    // 넷째 요구사항(1): 애니시아 공개 API(api.anissia.net)로 한국어 작품 검색 및 자막 자동 다운로드·적용
+    // 다섯째: 영문 애니메이션 제목을 한글 제목으로 변환해 애니시아 검색
     private fun fetchSubtitleFromAnissia() {
-        val manualInput = anissiaQueryInput.text.toString().trim()
         val rawEngTitle = currentTitle
-            .replace(Regex("""(?i)\b(watch|free|anime|online|sub|dub|episode\s*\d+|re:anime)\b"""), "")
+            .replace(Regex("""(?i)\b(watch|free|anime|online|sub|dub|episode\s*\d+|season\s*\d+|re:anime)\b"""), "")
             .replace("|", " ")
             .replace("-", " ")
             .trim()
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                // 1) 사용자가 한국어 검색어를 입력했으면 우선 사용, 비어있으면 영문 제목을 애니시아 검색어로 정제(또는 Gemini로 한국어 제목 변환)
-                var searchKeyword = manualInput.ifBlank { simplifyTitleForAnissia(rawEngTitle) }
-                val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
-                if (manualInput.isBlank() && apiKey.isNotBlank() && rawEngTitle.isNotBlank()) {
-                    val korTitle = translateTitleToKoreanForAnissia(apiKey, rawEngTitle)
-                    if (!korTitle.isNullOrBlank()) {
-                        searchKeyword = korTitle
-                    }
-                }
-
-                if (searchKeyword.isBlank()) {
+                if (rawEngTitle.isBlank()) {
                     withContext(Dispatchers.Main) {
-                        toast("검색할 작품명을 찾지 못했습니다. 위 입력칸에 한국어 제목을 적어주세요.")
+                        toast("현재 재생 중인 애니메이션 영문 제목을 찾지 못했습니다.")
                     }
                     return@launch
                 }
 
+                val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
+                val korKeyword = convertEnglishTitleToKorean(apiKey, rawEngTitle)
+
                 withContext(Dispatchers.Main) {
-                    statusTextView.text = "애니시아 검색 중: $searchKeyword (${currentEpisodeNum}화)"
+                    statusTextView.text = "애니시아 검색($korKeyword / ${currentEpisodeNum}화)..."
                 }
 
-                val encoded = URLEncoder.encode(searchKeyword, "UTF-8")
+                val encoded = URLEncoder.encode(korKeyword, "UTF-8")
                 val listUrl = URL("https://api.anissia.net/anime/list/0?q=$encoded")
                 val conn = listUrl.openConnection() as HttpURLConnection
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0")
@@ -838,13 +1021,13 @@ class MainActivity : AppCompatActivity() {
                 val contentArr = listJson.optJSONObject("data")?.optJSONArray("content")
                 if (contentArr == null || contentArr.length() == 0) {
                     withContext(Dispatchers.Main) {
-                        toast("애니시아에서 '$searchKeyword' 작품을 찾지 못했습니다.")
+                        toast("애니시아 '$korKeyword' 검색 결과 없음 → AI번역을 눌러보세요.")
                     }
                     return@launch
                 }
 
                 val animeNo = contentArr.getJSONObject(0).optInt("animeNo", -1)
-                val matchedSubject = contentArr.getJSONObject(0).optString("subject", searchKeyword)
+                val matchedSubject = contentArr.getJSONObject(0).optString("subject", korKeyword)
 
                 val capUrl = URL("https://api.anissia.net/anime/caption/animeNo/$animeNo")
                 val capConn = capUrl.openConnection() as HttpURLConnection
@@ -858,8 +1041,7 @@ class MainActivity : AppCompatActivity() {
                 var targetDownloadUrl = ""
                 for (i in 0 until captions.length()) {
                     val item = captions.getJSONObject(i)
-                    val epStr = item.optString("episode", "")
-                    val epNum = Regex("""\d+""").find(epStr)?.value?.toIntOrNull()
+                    val epNum = Regex("""\d+""").find(item.optString("episode", ""))?.value?.toIntOrNull()
                     val website = item.optString("website", "")
                     if (website.startsWith("http") && (epNum == currentEpisodeNum || targetDownloadUrl.isEmpty())) {
                         targetDownloadUrl = website
@@ -869,12 +1051,11 @@ class MainActivity : AppCompatActivity() {
 
                 if (targetDownloadUrl.isBlank()) {
                     withContext(Dispatchers.Main) {
-                        toast("애니시아 '$matchedSubject'에 다운로드 가능한 자막 링크가 없습니다.")
+                        toast("'$matchedSubject' ${currentEpisodeNum}화 직접 자막 링크가 없습니다.")
                     }
                     return@launch
                 }
 
-                // 직접 자막 파일(.ass/.srt/.zip) URL인 경우 즉시 다운로드 및 파싱
                 val fileConn = URL(targetDownloadUrl).openConnection() as HttpURLConnection
                 fileConn.instanceFollowRedirects = true
                 fileConn.setRequestProperty("User-Agent", "Mozilla/5.0")
@@ -890,7 +1071,7 @@ class MainActivity : AppCompatActivity() {
                         withContext(Dispatchers.Main) {
                             cues = parsed
                             refreshStatusLabel()
-                            toast("애니시아 자막 자동 적용 완료: $matchedSubject (${cues.size}줄)")
+                            toast("애니시아 자막 적용 완료: $matchedSubject (${cues.size}줄)")
                         }
                         return@launch
                     }
@@ -899,7 +1080,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 withContext(Dispatchers.Main) {
-                    toast("애니시아 '$matchedSubject' 자막은 제작자 블로그 링크 형태입니다. 파일 다운 후 업로드해 주세요.")
+                    toast("'$matchedSubject' 자막은 외부 페이지 링크입니다. AI번역을 이용해 보세요.")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -909,46 +1090,49 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun simplifyTitleForAnissia(raw: String): String {
-        return raw.split(" ").filter { it.length > 2 }.take(3).joinToString(" ")
+    private fun convertEnglishTitleToKorean(apiKey: String, engTitle: String): String {
+        val lower = engTitle.lowercase()
+        koToEnTitles.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let {
+            return it.key
+        }
+        if (apiKey.isNotBlank()) {
+            val prompt = "다음 애니메이션 영문 제목을 애니시아 검색용 대표 한국어 제목 한 줄로만 변환하세요(부제/설명 금지): $engTitle"
+            val translated = callGeminiWithFallback(apiKey, listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"), prompt)
+                ?.lines()?.firstOrNull()?.trim()
+            if (!translated.isNullOrBlank()) return translated
+        }
+        return engTitle.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
-    private fun translateTitleToKoreanForAnissia(apiKey: String, engTitle: String): String? {
-        val prompt = "다음 애니메이션 영문 제목의 공식 한국어 제목만 한 줄로 출력하세요(부제/설명 금지): $engTitle"
-        return callGeminiWithFallback(apiKey, listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"), prompt)
-            ?.lines()?.firstOrNull()?.trim()
-    }
-
-    // 넷째 요구사항(2): iframe 네트워크로 포착된 .vtt/.srt 자막 URL을 직접 내려받아 Gemini API로 한국어 번역
+    // 둘째 & 넷째: 자체 영어자막 기반 Gemini AI 번역 및 % 게이지 표시
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
-            toast("3. API 설정 탭에서 먼저 Gemini API 키를 입력하고 저장해 주세요.")
+            toast("3. API/자동닫힘 탭에서 먼저 Gemini API 키를 저장해 주세요.")
             return
         }
 
         translateJob?.cancel()
+        setTranslationProgress(0)
         translateJob = CoroutineScope(Dispatchers.IO).launch {
             withContext(Dispatchers.Main) {
-                statusTextView.text = "플레이어 자막 트랙(.vtt/.srt) 탐색 중..."
+                statusTextView.text = "자체 영어자막 트랙 추출 중..."
             }
 
-            // 네트워크 인터셉터에서 포착된 자막 URL 중 영어(메인) 우선, 없으면 일어(서브), 그 외 순으로 선택
             val urls = capturedTrackUrls.keys.toList()
-            val selectedUrl = urls.firstOrNull { Regex("""(?i)(eng|english|_en\.|-en\.|/en/)""").containsMatchIn(it) }
-                ?: urls.firstOrNull { Regex("""(?i)(jpn|jap|japanese|_ja\.|_jp\.|-ja\.)""").containsMatchIn(it) }
+            val englishUrl = urls.firstOrNull { Regex("""(?i)(eng|english|_en\.|-en\.|/en/)""").containsMatchIn(it) }
                 ?: urls.firstOrNull { it.lowercase().endsWith(".vtt") || it.lowercase().endsWith(".srt") }
                 ?: urls.firstOrNull()
 
-            if (selectedUrl == null) {
+            if (englishUrl == null) {
                 withContext(Dispatchers.Main) {
-                    toast("플레이어 자막 트랙을 아직 못 잡았습니다. 영상을 2~3초 재생한 뒤 다시 눌러주세요.")
+                    toast("자체 영어자막을 아직 못 잡았습니다. 영상을 재생한 뒤 다시 눌러주세요.")
                 }
                 return@launch
             }
 
             try {
-                val conn = URL(selectedUrl).openConnection() as HttpURLConnection
+                val conn = URL(englishUrl).openConnection() as HttpURLConnection
                 conn.setRequestProperty("User-Agent", "Mozilla/5.0")
                 conn.setRequestProperty("Referer", baseUrl)
                 conn.connectTimeout = 10000
@@ -956,7 +1140,7 @@ class MainActivity : AppCompatActivity() {
                 val rawSubText = conn.inputStream.bufferedReader().readText()
                 conn.disconnect()
 
-                val extracted = if (selectedUrl.lowercase().endsWith(".ass")) {
+                val extracted = if (englishUrl.lowercase().endsWith(".ass")) {
                     parseAss(rawSubText)
                 } else {
                     parseSrtOrVtt(rawSubText)
@@ -964,7 +1148,7 @@ class MainActivity : AppCompatActivity() {
 
                 if (extracted.isEmpty()) {
                     withContext(Dispatchers.Main) {
-                        toast("포착된 트랙에서 대사 줄을 파싱하지 못했습니다.")
+                        toast("영어자막 줄을 파싱하지 못했습니다.")
                     }
                     return@launch
                 }
@@ -972,7 +1156,7 @@ class MainActivity : AppCompatActivity() {
                 translateCuesWithGemini(apiKey, extracted)
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    toast("자막 트랙 다운로드 실패: ${e.message}")
+                    toast("영어자막 로드 실패: ${e.message}")
                 }
             }
         }
@@ -991,7 +1175,7 @@ class MainActivity : AppCompatActivity() {
                 .joinToString("\n")
 
             val prompt = """
-                다음 영어 또는 일본어 애니메이션 자막을 자연스러운 한국어로 번역해 주세요.
+                다음 영어 애니메이션 자막을 자연스러운 한국어로 번역해 주세요.
                 일본어 인명은 반드시 '성 + 이름' 순서로 표기하고, 입력된 번호(1|...) 형식을 유지해 번역된 줄만 출력하세요.
                 $linesPayload
             """.trimIndent()
@@ -999,7 +1183,7 @@ class MainActivity : AppCompatActivity() {
             val translatedText = callGeminiWithFallback(apiKey, models, prompt)
             if (translatedText == null) {
                 withContext(Dispatchers.Main) {
-                    toast("Gemini API 번역 중 오류가 발생했습니다. API 키 또는 한도를 확인하세요.")
+                    toast("AI번역 중 오류가 발생했습니다. API 키와 한도를 확인해 주세요.")
                 }
                 return
             }
@@ -1016,16 +1200,18 @@ class MainActivity : AppCompatActivity() {
             }
 
             i += chunk.size
-            val pct = ((i.toFloat() / total) * 100).toInt().coerceAtMost(100)
+            val pct = ((i.toFloat() / total) * 100).toInt().coerceIn(0, 100)
             withContext(Dispatchers.Main) {
-                statusTextView.text = "AI 자막 번역 진행률: $pct% ($i/$total)"
+                setTranslationProgress(pct)
+                statusTextView.text = "AI번역 진행 중: $pct% ($i/$total)"
             }
         }
 
         withContext(Dispatchers.Main) {
             cues = translatedAll
+            setTranslationProgress(100)
             refreshStatusLabel()
-            toast("한국어 AI 자막 번역 완료 (${cues.size}줄)")
+            toast("AI번역 완료 (${cues.size}줄)")
         }
     }
 
@@ -1078,7 +1264,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // 1순위: iframe 브릿지에서 보고된 video.currentTime 사용, 2순위: 최상위 document의 video 탐색
         if (iframeVideoTimeMs >= 0L) {
             renderCueForTime(iframeVideoTimeMs)
             return
@@ -1117,7 +1302,7 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (panelContainer.visibility == View.VISIBLE) {
-            panelContainer.visibility = View.GONE
+            closePanel()
         } else if (customView != null) {
             webView.webChromeClient?.onHideCustomView()
         } else if (webView.canGoBack()) {
