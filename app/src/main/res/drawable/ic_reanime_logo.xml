@@ -5,29 +5,23 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- 딥 다크 베이스 -->
+    <!-- 외곽 라운드 다크 뱃지 -->
     <path
-        android:fillColor="#070A0F"
-        android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+        android:fillColor="#090D12"
+        android:pathData="M14,14 L94,14 A8,8 0 0,1 102,22 L102,86 A8,8 0 0,1 94,94 L14,94 A8,8 0 0,1 6,86 L6,22 A8,8 0 0,1 14,14 Z" />
 
-    <!-- 역동적인 그린 슬래시 스트로크 -->
+    <!-- 역동적인 그린 슬래시 백드롭 -->
     <path
         android:fillColor="#65D61D"
-        android:pathData="M14,76 L46,28 L55,28 L25,76 Z" />
-    <path
-        android:fillColor="#3BA80C"
-        android:pathData="M56,79 L88,33 L95,33 L65,79 Z" />
+        android:pathData="M18,74 L44,30 L56,30 L30,74 Z" />
 
-    <!-- 'Re' 스타일 굵은 모노그램 -->
+    <!-- 대문자 'R' (기울임 볼드 스타일) -->
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M24,34 L48,34 A11,11 0 0,1 48,56 L39,56 L51,74 L39,74 L29,57 L29,74 L24,74 Z M29,40 L29,50 L46,50 A5,5 0 0,0 46,40 Z" />
+        android:pathData="M24,74 L35,34 L55,34 C64,34 69,39 67,47 C66,52 62,56 56,57 L64,74 L52,74 L46,59 L39,59 L35,74 Z M41,51 L51,51 C55,51 57,49 58,46 C58,43 56,41 52,41 L43,41 Z" />
+
+    <!-- 소문자 'e' (기울임 볼드 스타일 + 그린 포인트) -->
     <path
         android:fillColor="#84CC16"
-        android:pathData="M52,54 C52,44 60,39 69,39 C78,39 84,45 84,54 L84,57 L60,57 C61,63 65,66 70,66 C74,66 77,64 79,61 L84,65 C80,70 75,73 69,73 C59,73 52,66 52,54 Z M60,52 L76,52 C75,47 72,45 68,45 C64,45 61,47 60,52 Z" />
-
-    <!-- 하단 자막 라인 액센트 -->
-    <path
-        android:fillColor="#65D61D"
-        android:pathData="M24,80 L84,80 L84,84 L24,84 Z" />
+        android:pathData="M61,61 C59,52 66,45 76,45 C85,45 90,51 88,60 L87,62 L69,62 C69,66 71,68 75,68 C78,68 80,67 82,65 L87,69 C84,73 79,75 73,75 C64,75 59,69 61,61 Z M70,56 L80,56 C80,53 78,51 75,51 C72,51 70,53 70,56 Z" />
 </vector>
