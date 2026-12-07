@@ -52,6 +52,7 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 data class SubtitleCue(
@@ -202,13 +203,13 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val geminiModelCandidates = listOf(
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
         "gemini-3.0-flash",
         "gemini-3.1-flash",
         "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
-        "gemini-4-hydrogen",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite"
+        "gemini-4-hydrogen"
     )
 
     private val adKeywords = listOf(
@@ -270,6 +271,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openPanel() {
+        extractAnimeMetaFromPage(webView)
         panelContainer.visibility = View.VISIBLE
         toggleBtn.visibility = View.GONE
         if (anissiaQueryInput.text.isNullOrBlank()) {
@@ -311,14 +313,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun activateKoreanSubtitleOverlay(loadedCues: List<SubtitleCue>, labelPrefix: String) {
-        cues = loadedCues
+        cues = loadedCues.sortedBy { it.startMs }
         hideEmbeddedSubsEnabled = true
         suppressEmbeddedSubtitlesInWebView()
         refreshStatusLabel()
-        statusTextView.text = "$labelPrefix (${loadedCues.size}줄 적용됨) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
+        statusTextView.text = "$labelPrefix (${cues.size}줄 적용됨) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
+        cues.firstOrNull()?.let { first ->
+            subtitleTextView.text = first.text
+            subtitleTextView.visibility = View.VISIBLE
+            subtitleTextView.bringToFront()
+        }
     }
 
-    // 기존 영상 자막 레이어(track/cue/자막 텍스트 오버레이) 숨김
     private fun suppressEmbeddedSubtitlesInWebView() {
         val js = """
             (function() {
@@ -372,7 +378,6 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 자막 오버레이: 상단 잔상 방지를 위해 하단 기준 표시
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setShadowLayer(8f, 0f, 0f, Color.BLACK)
@@ -980,6 +985,7 @@ class MainActivity : AppCompatActivity() {
                 iframeVideoTimeMs = -1L
                 lastConvertedKoreanInput = ""
                 lastAppliedEnglishQuery = ""
+                guessTitleFromUrl(url)?.let { if (it.isNotBlank()) currentTitle = it }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -1072,6 +1078,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun guessTitleFromUrl(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val path = Uri.parse(url).path.orEmpty()
+        val slug = path.split("/").lastOrNull { it.isNotBlank() && !it.startsWith("episode", ignoreCase = true) } ?: return null
+        val cleaned = slug.replace(Regex("""[-_]+"""), " ").trim()
+        return if (cleaned.length >= 2 && !cleaned.equals("reanime", ignoreCase = true)) cleaned else null
+    }
+
     private fun injectAllFramesHook(view: WebView?) {
         val js = """
             (function() {
@@ -1146,13 +1160,21 @@ class MainActivity : AppCompatActivity() {
             (function() {
                 const bodyText = document.body ? document.body.innerText : '';
                 const epMatch = bodyText.match(/Episode\s*(\d+)/i);
-                const breadcrumbLinks = Array.from(document.querySelectorAll('nav a, .breadcrumb a, a[href*="/anime/"], a[href*="/series/"]'));
-                const crumbTitle = breadcrumbLinks
-                    .map(a => (a.innerText || '').trim())
-                    .find(t => t.length > 2 && !/^home$/i.test(t) && !/^episode/i.test(t));
-                const heading = document.querySelector('h1, h2');
-                const rawHeading = heading ? (heading.innerText || '').trim() : '';
-                const pickedTitle = crumbTitle || rawHeading || document.title || '';
+                const homeCrumb = Array.from(document.querySelectorAll('a, span, li, div'))
+                    .map(el => (el.innerText || '').trim())
+                    .find(t => /^home\s*>\s*.+/i.test(t) && t.length < 140);
+                let pickedTitle = '';
+                if (homeCrumb) {
+                    const parts = homeCrumb.split('>').map(s => s.trim()).filter(Boolean);
+                    pickedTitle = parts.find(p => !/^home$/i.test(p) && !/^episode\s*\d+/i.test(p)) || '';
+                }
+                if (!pickedTitle) {
+                    const heading = document.querySelector('h1, h2');
+                    const hText = heading ? (heading.innerText || '').trim() : '';
+                    if (hText && !/weekly schedule|latest episodes|stream/i.test(hText)) {
+                        pickedTitle = hText;
+                    }
+                }
                 return JSON.stringify({
                     title: pickedTitle,
                     ep: epMatch ? parseInt(epMatch[1], 10) : 1
@@ -1441,19 +1463,23 @@ class MainActivity : AppCompatActivity() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
-                val korKeyword = if (!manualQuery.isNullOrBlank()) {
-                    if (containsKorean(manualQuery)) manualQuery.trim()
-                    else convertEnglishTitleToKorean(apiKey, manualQuery.trim())
+                val sourceTitle = if (!manualQuery.isNullOrBlank()) {
+                    manualQuery.trim()
                 } else {
-                    val rawEngTitle = cleanEnglishAnimeTitle(currentTitle)
-                    if (rawEngTitle.isBlank()) {
-                        withContext(Dispatchers.Main) {
-                            toast("제목이 비어 있습니다. 직접 검색란에 제목을 입력해 주세요.")
-                        }
-                        return@launch
+                    cleanEnglishAnimeTitle(currentTitle).ifBlank {
+                        guessTitleFromUrl(webView.url).orEmpty()
                     }
-                    convertEnglishTitleToKorean(apiKey, rawEngTitle)
                 }
+
+                if (sourceTitle.isBlank()) {
+                    withContext(Dispatchers.Main) {
+                        toast("현재 페이지에 작품 제목이 없습니다. 직접 검색란에 제목을 입력해 주세요.")
+                    }
+                    return@launch
+                }
+
+                val korKeyword = if (containsKorean(sourceTitle)) sourceTitle
+                else convertEnglishTitleToKorean(apiKey, sourceTitle)
 
                 withContext(Dispatchers.Main) {
                     statusTextView.text = "애니시아 검색($korKeyword / ${targetEpisode}화)..."
@@ -1462,7 +1488,10 @@ class MainActivity : AppCompatActivity() {
                 val candidates = searchAnissiaCandidates(korKeyword)
                 if (candidates.isEmpty()) {
                     withContext(Dispatchers.Main) {
-                        toast("애니시아 '$korKeyword' 결과 없음 → 직접 검색이나 AI번역을 이용해 보세요.")
+                        openPopupSubtitleExtractor(
+                            "https://anissia.net/",
+                            "$korKeyword (${targetEpisode}화)"
+                        )
                     }
                     return@launch
                 }
@@ -1517,7 +1546,10 @@ class MainActivity : AppCompatActivity() {
 
                 if (targetDownloadUrl.isBlank()) {
                     withContext(Dispatchers.Main) {
-                        toast("'$matchedSubject' ${targetEpisode}화 자막 링크가 없습니다.")
+                        openPopupSubtitleExtractor(
+                            "https://anissia.net/",
+                            "$matchedSubject ${targetEpisode}화"
+                        )
                     }
                     return@launch
                 }
@@ -1531,9 +1563,8 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
-                // 직접 자막 파일이 아닌 외부 페이지(블로그/게시글 등)면 팝업 WebView로 열어서 자막 링크/텍스트 추출 시도
                 withContext(Dispatchers.Main) {
-                    openPopupSubtitleExtractor(targetDownloadUrl, matchedSubject)
+                    openPopupSubtitleExtractor(targetDownloadUrl, "$matchedSubject (${targetEpisode}화)")
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -1556,7 +1587,6 @@ class MainActivity : AppCompatActivity() {
             val directParsed = parseAnySubtitleStream(targetUrl.lowercase(), ByteArrayInputStream(raw.toByteArray(Charsets.UTF_8)))
             if (directParsed.isNotEmpty()) return directParsed
 
-            // 페이지 HTML 안에 직접 자막 파일(.ass, .srt, .smi, .zip) 링크가 있으면 추출
             val linkRegex = Regex("""https?://[^\s"'<>]+\.(?:ass|srt|smi|zip)(?:\?[^\s"'<>]*)?""", RegexOption.IGNORE_CASE)
             val embeddedLink = linkRegex.find(raw)?.value
             if (!embeddedLink.isNullOrBlank()) {
@@ -1588,7 +1618,7 @@ class MainActivity : AppCompatActivity() {
                         (function() {
                             const links = Array.from(document.querySelectorAll('a[href]')).map(a => a.href);
                             const subLink = links.find(h => /\.(ass|srt|smi|zip)(\?|$)/i.test(h));
-                            return JSON.stringify({ subLink: subLink || '', text: (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : '' });
+                            return JSON.stringify({ subLink: subLink || '' });
                         })();
                         """.trimIndent()
                     ) { jsonStr ->
@@ -1616,7 +1646,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         AlertDialog.Builder(this)
-            .setTitle("자막 링크 팝업 ($subject)")
+            .setTitle("자막 제작자 사이트 ($subject)")
             .setView(popupWebView)
             .setPositiveButton("닫기", null)
             .show()
@@ -1742,7 +1772,7 @@ class MainActivity : AppCompatActivity() {
         startSecRange: Int,
         endSecRange: Int
     ): Pair<List<SubtitleCue>, String> {
-        val cleanTitle = cleanEnglishAnimeTitle(title).ifBlank { "Anime" }
+        val cleanTitle = cleanEnglishAnimeTitle(title).ifBlank { guessTitleFromUrl(webView.url) ?: "Anime" }
         val prompt = """
             애니메이션 '$cleanTitle' Episode $episode 의 ${startSecRange}초부터 ${endSecRange}초 구간에 어울리는 자연스러운 한국어 대사 자막 30줄을 만들어 주세요.
             반드시 아래 형식으로만 출력하세요(설명/마크다운 금지):
@@ -2013,13 +2043,17 @@ class MainActivity : AppCompatActivity() {
             val videoMs = res?.toLongOrNull() ?: -1L
             if (videoMs >= 0L) {
                 renderCueForTime(videoMs)
+            } else {
+                renderCueForTime(0L)
             }
         }
     }
 
     private fun renderCueForTime(videoMs: Long) {
-        val adjustedMs = videoMs + (syncOffsetSec * 1000.0).toLong()
+        val adjustedMs = (videoMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(0L)
         val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs }
+            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 5000L }
+
         if (active != null) {
             subtitleTextView.text = active.text
             subtitleTextView.visibility = View.VISIBLE
