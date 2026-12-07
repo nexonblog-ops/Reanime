@@ -530,11 +530,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * 외부 크로스 도메인 iframe 플레이어의 경우 바깥 CSS가 내부로 들어가지 못하므로,
-     * 네트워크에서 가로챈 실제 스트림(.m3u8/.mp4)과 번역된 한국어 VTT 트랙을 결합한
-     * 직접 HTML5 <video> 플레이어로 교체해 100% 정확한 프레임 싱크와 원자막 제거를 동시에 달성합니다.
-     */
     private fun switchToDirectSyncedPlayerIfAvailable() {
         val streamUrl = capturedVideoStreamUrl
         if (streamUrl.isBlank()) {
@@ -625,7 +620,6 @@ class MainActivity : AppCompatActivity() {
             </html>
         """.trimIndent()
 
-        // 자체 플레이어 내장 <track>이 100% 프레임 정확도로 자막을 그리므로 중복 오버레이 숨김
         subtitleTextView.visibility = View.GONE
         cues = emptyList()
         webView.loadDataWithBaseURL("https://reanime.cz/", html, "text/html", "UTF-8", null)
@@ -1246,8 +1240,11 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onLiveOriginalSubtitle(rawText: String) {
-            liveOriginalCueText = rawText.trim()
-            lastLiveCueEventElapsedMs = SystemClock.elapsedRealtime()
+            val trimmed = rawText.trim()
+            if (trimmed.isNotEmpty()) {
+                liveOriginalCueText = trimmed
+                lastLiveCueEventElapsedMs = SystemClock.elapsedRealtime()
+            }
         }
 
         @JavascriptInterface
@@ -1446,7 +1443,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 val lower = url.lowercase()
 
-                // 실제 영상 스트림(.m3u8 마스터 플레이리스트 또는 .mp4) URL 포착
                 if ((lower.contains(".m3u8") || lower.contains(".mp4")) &&
                     !lower.contains("preview") && !lower.contains("thumb")
                 ) {
@@ -1586,7 +1582,6 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
-                // 외부 iframe 플레이어가 부모 창으로 보내는 postMessage 시간/상태 이벤트 수신
                 if (!window.__reanimePostMsgHooked) {
                     window.__reanimePostMsgHooked = true;
                     window.addEventListener('message', function(ev) {
@@ -1674,7 +1669,9 @@ class MainActivity : AppCompatActivity() {
                             window.ReAnimeBridge.onVideoTime(clockDom.curMs, clockDom.durMs, false);
                         }
                         const liveCap = readCurrentCaptionText(doc, activeVideo);
-                        window.ReAnimeBridge.onLiveOriginalSubtitle(liveCap || '');
+                        if (liveCap) {
+                            window.ReAnimeBridge.onLiveOriginalSubtitle(liveCap);
+                        }
                     }
                     doc.querySelectorAll('track').forEach(t => {
                         if (t.src && window.ReAnimeBridge) {
@@ -2730,15 +2727,10 @@ class MainActivity : AppCompatActivity() {
 
         val nowElapsed = SystemClock.elapsedRealtime()
 
-        // 1순위: 실시간 감지된 원자막과 1:1 매칭
+        // 1순위: 실시간 감지된 원자막과 1:1 매칭 (원자막 문자열이 있을 때만 우선 사용)
         val hasRecentLiveEvent = (nowElapsed - lastLiveCueEventElapsedMs) <= 800L
-        if (hasRecentLiveEvent && originalToKoreanMap.isNotEmpty()) {
-            val liveOrig = liveOriginalCueText
-            if (liveOrig.isBlank()) {
-                subtitleTextView.text = ""
-                subtitleTextView.visibility = View.GONE
-                return
-            }
+        val liveOrig = liveOriginalCueText
+        if (hasRecentLiveEvent && liveOrig.isNotBlank() && originalToKoreanMap.isNotEmpty()) {
             val matchedKo = lookupTranslatedLineForLiveOriginal(liveOrig)
             if (!matchedKo.isNullOrBlank()) {
                 subtitleTextView.text = matchedKo
@@ -2748,7 +2740,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 2순위: postMessage / DOM에서 받은 정확한 재생 시간(ms)
+        // 2순위: postMessage / DOM에서 받은 재생 시간(ms)
         val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2500L
         if (hasFreshVideoTime) {
             renderCueForTime(iframeVideoTimeMs)
@@ -2762,6 +2754,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // 3순위: 외부 iframe 시간 수신이 안 될 때 폴백 시계
         if (fallbackWallStartMs < 0L) {
             resetFallbackClock(cues.first().startMs)
         }
@@ -2780,7 +2773,7 @@ class MainActivity : AppCompatActivity() {
         val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs && it.text.isNotBlank() }
             ?: cues.filter { it.text.isNotBlank() }
                 .minByOrNull { abs(it.startMs - adjustedMs) }
-                ?.takeIf { abs(it.startMs - adjustedMs) <= 1000L }
+                ?.takeIf { abs(it.startMs - adjustedMs) <= 1200L }
 
         if (active != null && active.text.isNotBlank()) {
             subtitleTextView.text = active.text
