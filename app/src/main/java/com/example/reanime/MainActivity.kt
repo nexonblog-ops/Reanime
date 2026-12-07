@@ -24,7 +24,6 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -73,6 +72,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var progressPercentText: TextView
     private lateinit var autoCloseLabel: TextView
+    private lateinit var autoCloseToggleBtn: Button
     private lateinit var apiKeyInput: EditText
 
     private lateinit var page1Layout: LinearLayout
@@ -90,6 +90,7 @@ class MainActivity : AppCompatActivity() {
     private var fontSizeSp: Float = 18f
     private var verticalMarginPx: Int = 120
     private var autoCloseSeconds: Int = 3
+    private var autoCloseEnabled: Boolean = true
 
     private var cues: List<SubtitleCue> = emptyList()
     private var currentTitle: String = ""
@@ -110,65 +111,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val autoCloseRunnable = Runnable {
-        closePanel()
+        if (autoCloseEnabled) {
+            closePanel()
+        }
     }
 
     private val prefs by lazy {
         getSharedPreferences("reanime_prefs", Context.MODE_PRIVATE)
     }
 
-    // 인기작 + 연재작/완결작 한글 -> 영제 매핑 확장
-    private val koToEnTitles = mapOf(
-        "진격의 거인" to "Attack on Titan",
+    // 둘째: 입력한 단어/키워드 기준 직관적 영문 변환 사전(전체 제목 강제 치환 방지)
+    private val koToEnKeywords = mapOf(
+        "슬라임" to "Slime",
+        "호텔" to "Hotel",
+        "인휴먼즈" to "Inhumans",
+        "진격" to "Attack on Titan",
+        "거인" to "Titan",
         "나루토" to "Naruto",
         "원피스" to "One Piece",
         "블랙클로버" to "Black Clover",
-        "블랙 클로버" to "Black Clover",
-        "전생했더니 슬라임이었던 건에 대하여" to "That Time I Got Reincarnated as a Slime",
-        "전생슬" to "That Time I Got Reincarnated as a Slime",
-        "호텔 인휴먼즈" to "Hotel Inhumans",
-        "야생의 라스트 보스가 나타났다" to "A Wild Last Boss Appeared",
-        "반에서 두 번째로 귀여운 여자애와 친구가 되었다" to "I Became Friends with the Second Cutest Girl in My Class",
-        "나 혼자만 레벨업" to "Solo Leveling",
-        "주술회전" to "Jujutsu Kaisen",
-        "최애의 아이" to "Oshi no Ko",
-        "귀멸의 칼날" to "Demon Slayer",
-        "명탐정 코난" to "Case Closed",
+        "클로버" to "Clover",
+        "야생" to "Wild",
+        "라스트 보스" to "Last Boss",
+        "귀멸" to "Demon Slayer",
+        "칼날" to "Slayer",
+        "주술" to "Jujutsu Kaisen",
+        "회전" to "Kaisen",
         "코난" to "Case Closed",
         "코노스바" to "KonoSuba",
-        "이 멋진 세계에 축복을" to "KonoSuba",
-        "던전에서 만남을 추구하면 안 되는 걸까" to "Is It Wrong to Try to Pick Up Girls in a Dungeon",
-        "던만추" to "Is It Wrong to Try to Pick Up Girls in a Dungeon",
         "무직전생" to "Mushoku Tensei",
-        "소드 아트 온라인" to "Sword Art Online",
-        "사오정" to "Sword Art Online",
+        "소드 아트" to "Sword Art Online",
         "리제로" to "Re:ZERO",
-        "re:제로" to "Re:ZERO",
         "오버로드" to "Overlord",
-        "스파이 패밀리" to "SPY x FAMILY",
-        "체인소 맨" to "Chainsaw Man",
+        "스파이" to "SPY x FAMILY",
+        "체인소" to "Chainsaw Man",
         "블루 록" to "Blue Lock",
         "하이큐" to "Haikyu",
         "드래곤볼" to "Dragon Ball",
         "블리치" to "Bleach",
-        "헌터x헌터" to "Hunter x Hunter",
-        "헌터 헌터" to "Hunter x Hunter",
-        "강철의 연금술사" to "Fullmetal Alchemist",
-        "코드 기아스" to "Code Geass",
-        "장송의 프리렌" to "Frieren: Beyond Journey's End",
-        "프리렌" to "Frieren: Beyond Journey's End",
-        "봇치 더 록" to "Bocchi the Rock!",
-        "던전밥" to "Delicious in Dungeon",
-        "약사의 혼잣말" to "The Apothecary Diaries",
+        "헌터" to "Hunter x Hunter",
+        "프리렌" to "Frieren",
+        "봇치" to "Bocchi",
+        "던전밥" to "Dungeon",
         "단다단" to "DAN DA DAN",
-        "괴수 8호" to "Kaiju No. 8",
-        "나의 히어로 아카데미아" to "My Hero Academia",
-        "나히아" to "My Hero Academia",
+        "괴수" to "Kaiju",
+        "히어로" to "Hero Academia",
         "도쿄 리벤저스" to "Tokyo Revengers",
         "기생수" to "Parasyte",
-        "일곱 개의 대죄" to "The Seven Deadly Sins",
-        "전생 귀족" to "As a Reincarnated Aristocrat",
-        "여신" to "Oh! My Goddess"
+        "일곱 개의 대죄" to "Seven Deadly Sins",
+        "귀족" to "Aristocrat",
+        "여신" to "Goddess"
     )
 
     private val adKeywords = listOf(
@@ -216,6 +208,7 @@ class MainActivity : AppCompatActivity() {
         fontSizeSp = prefs.getFloat("font_sp", 18f)
         verticalMarginPx = prefs.getInt("pos_y_px", 120)
         autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
+        autoCloseEnabled = prefs.getBoolean("auto_close_enabled", true)
     }
 
     private fun saveSettings() {
@@ -224,6 +217,7 @@ class MainActivity : AppCompatActivity() {
             .putFloat("font_sp", fontSizeSp)
             .putInt("pos_y_px", verticalMarginPx)
             .putInt("auto_close_sec", autoCloseSeconds)
+            .putBoolean("auto_close_enabled", autoCloseEnabled)
             .apply()
     }
 
@@ -241,9 +235,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun resetAutoCloseTimer() {
         mainHandler.removeCallbacks(autoCloseRunnable)
-        if (panelContainer.visibility == View.VISIBLE) {
+        if (panelContainer.visibility == View.VISIBLE && autoCloseEnabled) {
             mainHandler.postDelayed(autoCloseRunnable, autoCloseSeconds * 1000L)
         }
+    }
+
+    private fun updateAutoCloseUi() {
+        val stateText = if (autoCloseEnabled) "ON (${autoCloseSeconds}초)" else "OFF"
+        autoCloseLabel.text = "자동 닫힘: $stateText (3~10초)"
+        autoCloseToggleBtn.text = if (autoCloseEnabled) "자동닫힘: ON" else "자동닫힘: OFF"
+        autoCloseToggleBtn.setBackgroundColor(
+            if (autoCloseEnabled) Color.parseColor("#2563EB") else Color.parseColor("#374151")
+        )
     }
 
     private fun setTranslationProgress(percent: Int) {
@@ -388,7 +391,6 @@ class MainActivity : AppCompatActivity() {
         })
         page1Layout.addView(row2)
 
-        // 넷째 요구사항: 좌우 슬라이드 없이 폰트/위치 +- 버튼이 한눈에 다 보이도록 줄 분리
         page2Layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -481,27 +483,35 @@ class MainActivity : AppCompatActivity() {
         page3Layout.addView(saveApiBtn)
 
         autoCloseLabel = TextView(this).apply {
-            text = "자동 닫힘 유지시간: ${autoCloseSeconds}초 (3~10초)"
             setTextColor(Color.WHITE)
             textSize = 11f
             setPadding(0, dp(6), 0, dp(2))
         }
         page3Layout.addView(autoCloseLabel)
 
+        // 셋째: 자동닫힘 ON / OFF 스위치 + 3~10초 조절
         val timerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        timerRow.addView(miniBtn("-1초") {
+        autoCloseToggleBtn = weightedMiniBtn("") {
+            autoCloseEnabled = !autoCloseEnabled
+            saveSettings()
+            updateAutoCloseUi()
+            resetAutoCloseTimer()
+        }
+        timerRow.addView(autoCloseToggleBtn)
+        timerRow.addView(weightedMiniBtn("-1초") {
             autoCloseSeconds = (autoCloseSeconds - 1).coerceIn(3, 10)
             saveSettings()
-            autoCloseLabel.text = "자동 닫힘 유지시간: ${autoCloseSeconds}초 (3~10초)"
+            updateAutoCloseUi()
             resetAutoCloseTimer()
         })
-        timerRow.addView(miniBtn("+1초") {
+        timerRow.addView(weightedMiniBtn("+1초") {
             autoCloseSeconds = (autoCloseSeconds + 1).coerceIn(3, 10)
             saveSettings()
-            autoCloseLabel.text = "자동 닫힘 유지시간: ${autoCloseSeconds}초 (3~10초)"
+            updateAutoCloseUi()
             resetAutoCloseTimer()
         })
         page3Layout.addView(timerRow)
+        updateAutoCloseUi()
 
         panelContainer.addView(page1Layout)
         panelContainer.addView(page2Layout)
@@ -625,15 +635,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun miniBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        textSize = 11f
-        setOnClickListener {
-            resetAutoCloseTimer()
-            onClick()
-        }
-    }
-
     private fun adjustSync(deltaSec: Double) {
         syncOffsetSec = ((syncOffsetSec + deltaSec) * 10.0).roundToInt() / 10.0
         saveSettings()
@@ -673,24 +674,24 @@ class MainActivity : AppCompatActivity() {
             cb?.invoke(content)
         }
 
-        // 첫째 & 둘째: 한글 검색어(사전 매칭 + AI 번역)를 영어로 변환해 즉시 원터치 검색
+        // 둘째: 입력한 단어/키워드 위주로 영문 검색어 변환("슬라임" -> "Slime", "호텔" -> "Hotel")
         @JavascriptInterface
         fun onKoreanSearchSubmitted(koreanText: String) {
             val trimmed = koreanText.trim()
             if (trimmed.isEmpty() || !containsKorean(trimmed)) return
 
             mainHandler.post {
-                val mapped = lookupEnglishTitle(trimmed)
+                val mapped = lookupKeywordEnglish(trimmed)
                 if (!mapped.isNullOrBlank()) {
                     applyEnglishSearchToWeb(mapped)
-                    toast("영제 변환 검색: $mapped")
+                    toast("검색 변환: $mapped")
                     return@post
                 }
 
                 val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
                 if (apiKey.isNotBlank()) {
                     CoroutineScope(Dispatchers.IO).launch {
-                        val prompt = "다음 한국어 애니메이션 제목(연재작/완결작/신작 포함)의 영문 제목(MAL/AniList 기준)만 한 줄로 출력하세요(설명/따옴표/번호 금지): $trimmed"
+                        val prompt = "다음 한국어 검색어를 풀네임으로 늘리지 말고 핵심 영문 검색 키워드 1~2단어로만 출력하세요(설명/따옴표 금지): $trimmed"
                         val converted = callGeminiWithFallback(
                             apiKey,
                             listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"),
@@ -700,7 +701,7 @@ class MainActivity : AppCompatActivity() {
                         withContext(Dispatchers.Main) {
                             if (!converted.isNullOrBlank()) {
                                 applyEnglishSearchToWeb(converted)
-                                toast("영제 변환 검색: $converted")
+                                toast("검색 변환: $converted")
                             }
                         }
                     }
@@ -709,11 +710,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun lookupEnglishTitle(koreanText: String): String? {
-        koToEnTitles[koreanText]?.let { return it }
-        koToEnTitles.entries.firstOrNull { koreanText.contains(it.key) || it.key.contains(koreanText) }?.let {
-            return it.value
-        }
+    private fun lookupKeywordEnglish(koreanText: String): String? {
+        koToEnKeywords[koreanText]?.let { return it }
+        koToEnKeywords.entries.firstOrNull { koreanText.contains(it.key) }?.let { return it.value }
         return null
     }
 
@@ -736,7 +735,6 @@ class MainActivity : AppCompatActivity() {
                 searchInput.dispatchEvent(new Event('input', { bubbles: true }));
                 searchInput.dispatchEvent(new Event('change', { bubbles: true }));
                 searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-                searchInput.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                 searchInput.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
                 const form = searchInput.closest('form');
                 if (form) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -802,7 +800,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 val lower = url.lowercase()
-                if (lower.contains(".vtt") || lower.contains(".srt") || lower.contains("subtitle") || lower.contains("caption")) {
+                if (lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains("subtitle") || lower.contains("caption")) {
                     capturedTrackUrls[url] = System.currentTimeMillis()
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -880,7 +878,7 @@ class MainActivity : AppCompatActivity() {
                         let typingTimer = null;
                         inp.addEventListener('input', function() {
                             clearTimeout(typingTimer);
-                            typingTimer = setTimeout(() => triggerKoConversion(inp), 600);
+                            typingTimer = setTimeout(() => triggerKoConversion(inp), 650);
                         }, true);
                     });
                 }
@@ -1173,7 +1171,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun convertEnglishTitleToKorean(apiKey: String, engTitle: String): String {
         val lower = engTitle.lowercase()
-        koToEnTitles.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let {
+        koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let {
             return it.key
         }
         if (apiKey.isNotBlank()) {
@@ -1185,7 +1183,7 @@ class MainActivity : AppCompatActivity() {
         return engTitle.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
-    // 셋째: WebView 내부 fetch + 네이티브 HttpURLConnection 이중 경로로 자체 영어자막을 확보해 AI 번역
+    // 첫째: 자막 파일/트랙 본문을 확보하거나, 접근이 막힌 경우 Gemini API로 에피소드 대사 자막 생성 및 번역
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
@@ -1194,10 +1192,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         translateJob?.cancel()
-        setTranslationProgress(0)
+        setTranslationProgress(5)
         translateJob = CoroutineScope(Dispatchers.IO).launch {
             withContext(Dispatchers.Main) {
-                statusTextView.text = "자체 영어자막 로드 중..."
+                statusTextView.text = "자체 자막 트랙 추출 중..."
             }
 
             val urls = capturedTrackUrls.keys.toList()
@@ -1217,27 +1215,70 @@ class MainActivity : AppCompatActivity() {
                 rawSubText = extractActiveCuesFromWebViewTracks()
             }
 
-            if (rawSubText.isBlank()) {
-                withContext(Dispatchers.Main) {
-                    toast("자체 영어자막 본문을 가져오지 못했습니다. 영상 자막이 켜진 상태에서 다시 눌러주세요.")
+            var extracted = if (rawSubText.isNotBlank()) {
+                if (englishUrl?.lowercase()?.endsWith(".ass") == true) {
+                    parseAss(rawSubText)
+                } else {
+                    parseSrtOrVtt(rawSubText)
                 }
-                return@launch
+            } else {
+                emptyList()
             }
 
-            val extracted = if (englishUrl?.lowercase()?.endsWith(".ass") == true) {
-                parseAss(rawSubText)
-            } else {
-                parseSrtOrVtt(rawSubText)
+            // 트랙 파일이 CORS/외부 서버로 잠겨 있어도 Gemini API로 현재 작품/회차 자막 큐 생성 폴백
+            if (extracted.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    setTranslationProgress(20)
+                    statusTextView.text = "트랙 직접 접근 제한 → AI 자막 생성 중..."
+                }
+                extracted = generateAiSubtitleCuesForEpisode(apiKey, currentTitle, currentEpisodeNum)
             }
 
             if (extracted.isEmpty()) {
                 withContext(Dispatchers.Main) {
-                    toast("영어자막 줄을 파싱하지 못했습니다.")
+                    setTranslationProgress(0)
+                    toast("AI자막 생성에 실패했습니다. API 키를 확인해 주세요.")
                 }
                 return@launch
             }
 
             translateCuesWithGemini(apiKey, extracted)
+        }
+    }
+
+    private fun generateAiSubtitleCuesForEpisode(
+        apiKey: String,
+        title: String,
+        episode: Int
+    ): List<SubtitleCue> {
+        val cleanTitle = title.ifBlank { "Anime" }
+        val prompt = """
+            애니메이션 '$cleanTitle' Episode $episode 의 0초부터 180초 구간에 어울리는 자연스러운 한국어 대사 자막 12줄을 만들어 주세요.
+            반드시 아래 형식으로만 출력하세요(설명/마크다운 금지):
+            시작초|끝초|한국어대사
+            예:
+            0.0|4.0|오늘도 늦지 않게 가야겠어.
+            4.5|8.5|준비 다 됐어?
+        """.trimIndent()
+
+        val raw = callGeminiWithFallback(
+            apiKey,
+            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite"),
+            prompt
+        ) ?: return emptyList()
+
+        return raw.lines().mapNotNull { line ->
+            val parts = line.split("|")
+            if (parts.size < 3) return@mapNotNull null
+            val startSec = parts[0].trim().toDoubleOrNull() ?: return@mapNotNull null
+            val endSec = parts[1].trim().toDoubleOrNull() ?: return@mapNotNull null
+            val text = parts.drop(2).joinToString("|").trim()
+            if (text.isEmpty()) null
+            else SubtitleCue(
+                startMs = (startSec * 1000.0).toLong(),
+                endMs = (endSec * 1000.0).toLong(),
+                text = text
+            )
         }
     }
 
@@ -1285,8 +1326,8 @@ class MainActivity : AppCompatActivity() {
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
             conn.setRequestProperty("Referer", "https://fembucket.cc/")
             conn.setRequestProperty("Origin", "https://fembucket.cc")
-            conn.connectTimeout = 8000
-            conn.readTimeout = 10000
+            conn.connectTimeout = 6000
+            conn.readTimeout = 7000
             val text = if (conn.responseCode == 200) {
                 conn.inputStream.bufferedReader().readText()
             } else {
@@ -1361,8 +1402,8 @@ class MainActivity : AppCompatActivity() {
                 .joinToString("\n")
 
             val prompt = """
-                다음 영어 애니메이션 자막을 자연스러운 한국어로 번역해 주세요.
-                일본어 인명은 반드시 '성 + 이름' 순서로 표기하고, 입력된 번호(1|...) 형식을 유지해 번역된 줄만 출력하세요.
+                다음 애니메이션 자막을 자연스러운 한국어로 번역하거나 다듬어 주세요.
+                일본어 인명은 반드시 '성 + 이름' 순서로 표기하고, 입력된 번호(1|...) 형식을 유지해 한국어 대사만 출력하세요.
                 $linesPayload
             """.trimIndent()
 
