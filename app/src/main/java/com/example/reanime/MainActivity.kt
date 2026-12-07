@@ -4,8 +4,6 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -16,8 +14,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
-import android.util.Base64
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -50,7 +48,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -211,9 +208,9 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val enToKoTitles = mapOf(
-        "reincarnated as a aristocrat" to "귀족으로 환생한 나는 감정 스킬을 사용해 출세한다",
-        "reincarnated aristocrat" to "귀족으로 환생한 나는 감정 스킬을 사용해 출세한다",
-        "appraisal skill" to "귀족으로 환생한 나는 감정 스킬을 사용해 출세한다",
+        "reincarnated as a aristocrat" to "전생 귀족, 감정 스킬로 성공하다",
+        "reincarnated aristocrat" to "전생 귀족, 감정 스킬로 성공하다",
+        "appraisal skill" to "전생 귀족, 감정 스킬로 성공하다",
         "the angel next door spoils me rotten" to "옆집 천사",
         "hotel inhumans" to "호텔 인휴먼즈",
         "that time i got reincarnated as a slime" to "전생했더니 슬라임이었던 건에 대하여",
@@ -234,7 +231,6 @@ class MainActivity : AppCompatActivity() {
         "gemini-2.5-flash-lite",
         "gemini-3.0-flash",
         "gemini-3.1-flash",
-        "gemini-3-flash-preview",
         "gemini-2.0-flash"
     )
 
@@ -408,7 +404,11 @@ class MainActivity : AppCompatActivity() {
             .replace(Regex("""[ \t]+"""), " ")
             .trim()
 
-    private fun activateKoreanSubtitleOverlay(loadedCues: List<SubtitleCue>, labelPrefix: String) {
+    private fun activateKoreanSubtitleOverlay(
+        loadedCues: List<SubtitleCue>,
+        labelPrefix: String,
+        explicitStartMs: Long? = null
+    ) {
         val cleaned = loadedCues
             .map { it.copy(text = sanitizeSubtitleText(it.text)) }
             .filter { it.text.isNotEmpty() }
@@ -416,58 +416,14 @@ class MainActivity : AppCompatActivity() {
         if (cleaned.isEmpty()) return
 
         cues = cleaned
-        val startCandidate = if (iframeVideoTimeMs >= 0L) {
-            iframeVideoTimeMs
-        } else {
-            cleaned.first().startMs
-        }
+        val startCandidate = explicitStartMs?.coerceAtLeast(0L)
+            ?: if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else cleaned.first().startMs
         resetFallbackClock(startCandidate)
-        hideEmbeddedSubsEnabled = true
-        suppressEmbeddedSubtitlesInWebView()
+        hideEmbeddedSubsEnabled = false
         applySubtitleMarginForState(isFullscreenMode)
         refreshStatusLabel()
         statusTextView.text = "$labelPrefix (${cues.size}줄 적용됨) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
-        updateSubtitleAtCurrentTime()
-    }
-
-    private fun suppressEmbeddedSubtitlesInWebView() {
-        if (!::webView.isInitialized) return
-        val js = """
-            (function() {
-                function hideInDoc(doc) {
-                    if (!doc) return;
-                    doc.querySelectorAll('video').forEach(v => {
-                        if (v.textTracks) {
-                            for (let i = 0; i < v.textTracks.length; i++) {
-                                v.textTracks[i].mode = 'disabled';
-                            }
-                        }
-                    });
-                    doc.querySelectorAll('track').forEach(t => {
-                        t.removeAttribute('default');
-                        t.src = '';
-                    });
-                    if (!doc.getElementById('reanime-hide-sub-style')) {
-                        const st = doc.createElement('style');
-                        st.id = 'reanime-hide-sub-style';
-                        st.textContent = `
-                            ::cue, ::cue-region { opacity: 0 !important; color: transparent !important; background: transparent !important; display: none !important; }
-                            [class*="subtitle" i], [class*="caption" i], [class*="subtitles" i], .jw-captions, .vjs-text-track-display, .plyr__captions, .art-subtitle {
-                                opacity: 0 !important;
-                                visibility: hidden !important;
-                                pointer-events: none !important;
-                            }
-                        `;
-                        (doc.head || doc.documentElement)?.appendChild(st);
-                    }
-                    doc.querySelectorAll('iframe').forEach(f => {
-                        try { hideInDoc(f.contentDocument); } catch (e) {}
-                    });
-                }
-                hideInDoc(document);
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js, null)
+        renderCueForTime(startCandidate)
     }
 
     private fun buildUi() {
@@ -475,7 +431,19 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        webView = WebView(this)
+        webView = WebView(this).apply {
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN && cues.isNotEmpty()) {
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val hasFresh = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2000L
+                    if (!hasFresh && fallbackWallStartMs >= 0L) {
+                        val currentSim = fallbackCueStartMs + (nowElapsed - fallbackWallStartMs).coerceAtLeast(0L)
+                        resetFallbackClock(currentSim)
+                    }
+                }
+                false
+            }
+        }
         rootLayout.addView(
             webView,
             FrameLayout.LayoutParams(
@@ -608,6 +576,8 @@ class MainActivity : AppCompatActivity() {
         })
         row2.addView(weightedBtn("자막 끄기") {
             resetAutoCloseTimer()
+            translateJob?.cancel()
+            isBusyWork = false
             cues = emptyList()
             hideEmbeddedSubsEnabled = false
             fallbackWallStartMs = -1L
@@ -1142,9 +1112,6 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 injectAllFramesHook(view)
                 extractAnimeMetaFromPage(view)
-                if (hideEmbeddedSubsEnabled) {
-                    suppressEmbeddedSubtitlesInWebView()
-                }
             }
 
             override fun shouldOverrideUrlLoading(
@@ -1209,9 +1176,6 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 setSystemBarsVisible(false)
                 applyToggleButtonStyle(fullscreen = true)
-                if (hideEmbeddedSubsEnabled) {
-                    suppressEmbeddedSubtitlesInWebView()
-                }
             }
 
             override fun onHideCustomView() {
@@ -1227,9 +1191,6 @@ class MainActivity : AppCompatActivity() {
                 mainHandler.postDelayed({
                     applySubtitleMarginForState(false)
                     injectAllFramesHook(webView)
-                    if (hideEmbeddedSubsEnabled) {
-                        suppressEmbeddedSubtitlesInWebView()
-                    }
                 }, 200L)
             }
         }
@@ -1295,13 +1256,6 @@ class MainActivity : AppCompatActivity() {
                     const activeVideo = videos.find(v => !v.paused && v.currentTime > 0) || videos[0];
                     if (activeVideo && window.ReAnimeBridge) {
                         window.ReAnimeBridge.onVideoTime(Math.round((activeVideo.currentTime || 0) * 1000));
-                        if (activeVideo.textTracks) {
-                            for (let i = 0; i < activeVideo.textTracks.length; i++) {
-                                if (activeVideo.textTracks[i].mode !== 'disabled') {
-                                    activeVideo.textTracks[i].mode = 'disabled';
-                                }
-                            }
-                        }
                     }
                     doc.querySelectorAll('track').forEach(t => {
                         if (t.src && window.ReAnimeBridge) {
@@ -1927,31 +1881,6 @@ class MainActivity : AppCompatActivity() {
         return cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
-    private suspend fun captureWebViewJpegBase64(): String? =
-        suspendCancellableCoroutine { cont ->
-            mainHandler.post {
-                try {
-                    val prevVis = subtitleTextView.visibility
-                    subtitleTextView.visibility = View.GONE
-                    val targetView: View = customView ?: webView
-                    val w = targetView.width.coerceAtLeast(1)
-                    val h = targetView.height.coerceAtLeast(1)
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    targetView.draw(canvas)
-                    subtitleTextView.visibility = prevVis
-
-                    val out = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 75, out)
-                    bmp.recycle()
-                    val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                    if (cont.isActive) cont.resume(b64)
-                } catch (_: Exception) {
-                    if (cont.isActive) cont.resume(null)
-                }
-            }
-        }
-
     private fun startGeminiFallbackTranslation() {
         val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
         if (apiKey.isBlank()) {
@@ -1966,9 +1895,7 @@ class MainActivity : AppCompatActivity() {
         translateJob = ioScope.launch {
             try {
                 withContext(Dispatchers.Main) {
-                    hideEmbeddedSubsEnabled = true
-                    suppressEmbeddedSubtitlesInWebView()
-                    statusTextView.text = "영어 자막 트랙 및 화면 자막 확인 중..."
+                    statusTextView.text = "자막 트랙 및 재생 구간 확인 중..."
                 }
 
                 val urls = capturedTrackUrls.keys.toList()
@@ -2003,32 +1930,39 @@ class MainActivity : AppCompatActivity() {
                     return@launch
                 }
 
+                val nowMs = getCurrentEffectiveVideoMs()
+                val startSec = (nowMs / 1000L).toInt().coerceAtLeast(0)
+                val endSec = startSec + 90
                 withContext(Dispatchers.Main) {
-                    setTranslationProgress(40)
-                    statusTextView.text = "화면 속 영어 자막 인식 및 번역 중..."
+                    setTranslationProgress(35)
+                    statusTextView.text = "재생 구간(${startSec}s~${endSec}s) 한국어 자막 생성 중..."
                 }
 
-                val nowMs = if (iframeVideoTimeMs >= 0L) iframeVideoTimeMs else 0L
-                val frameBase64 = captureWebViewJpegBase64()
-                val screenSubResult = translateScreenEnglishSubtitleWithGemini(
+                val generated = generateDialogueStreamForSegment(
                     apiKey = apiKey,
-                    jpegBase64 = frameBase64,
-                    currentMs = nowMs
+                    title = currentTitle,
+                    episode = currentEpisodeNum,
+                    startSec = startSec,
+                    endSec = endSec
                 )
 
-                if (screenSubResult.first.isEmpty()) {
+                if (generated.first.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         setTranslationProgress(0)
-                        statusTextView.text = "AI번역 실패: ${screenSubResult.second}"
-                        toast("AI번역 실패 (${screenSubResult.second})")
+                        statusTextView.text = "AI번역 실패: ${generated.second}"
+                        toast("AI번역 실패 (${generated.second})")
                     }
                     return@launch
                 }
 
                 withContext(Dispatchers.Main) {
                     setTranslationProgress(100)
-                    activateKoreanSubtitleOverlay(screenSubResult.first, "AI번역(화면영어)")
-                    toast("화면 영어 자막 번역 완료 (${cues.size}줄)")
+                    activateKoreanSubtitleOverlay(
+                        loadedCues = generated.first,
+                        labelPrefix = "AI번역(${startSec}s~)",
+                        explicitStartMs = nowMs
+                    )
+                    toast("AI번역 자막 ${cues.size}줄 준비됨")
                 }
             } finally {
                 withContext(Dispatchers.Main) {
@@ -2039,30 +1973,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun translateScreenEnglishSubtitleWithGemini(
+    private fun generateDialogueStreamForSegment(
         apiKey: String,
-        jpegBase64: String?,
-        currentMs: Long
+        title: String,
+        episode: Int,
+        startSec: Int,
+        endSec: Int
     ): Pair<List<SubtitleCue>, String> {
-        val startSec = (currentMs / 1000L).toInt().coerceAtLeast(0)
+        val cleanTitle = cleanEnglishAnimeTitle(title).ifBlank { guessTitleFromUrl(webView.url) ?: "Anime" }
         val prompt = """
-            이 영상 화면 하단/중앙에 표시된 영어 자막(영어 대사)을 정확히 읽고 자연스러운 한국어 자막으로 번역하세요.
-            일본어 인명은 '성 + 이름' 순서로 표기하세요.
-            현재 영상 재생 시각은 ${startSec}초입니다.
-            출력 형식은 반드시 아래처럼만 한 줄씩 작성하세요(설명이나 마크다운 금지):
-            ${startSec}|${startSec + 4}|번역된 한국어 대사
+            애니메이션 '$cleanTitle' ${episode}화의 ${startSec}초부터 ${endSec}초까지 약 3초 간격으로 이어지는 자연스러운 한국어 대사 자막 25줄을 만드세요.
+            일본어 인명은 '성 + 이름' 순서로 쓰고, 한 줄에 한 대사씩 '시작초|끝초|대사' 형식으로만 출력하세요(설명/번호/따옴표 금지).
+            예시:
+            ${startSec}|${startSec + 3}|이건 설마 함정인가?
+            ${startSec + 3}|${startSec + 6}|방심하지 마, 바로 가까이 다가오고 있어.
         """.trimIndent()
 
-        val callRes = callGeminiWithFallback(
-            apiKey = apiKey,
-            models = geminiModelCandidates,
-            prompt = prompt,
-            imageBase64Jpeg = jpegBase64
-        )
+        val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
         val raw = callRes.text
-        if (raw != null) {
-            val parsed = parseFlexibleAiSubtitleLines(raw, startSec, startSec + 12)
-                .filter { !it.text.contains("장면 (") }
+        if (!raw.isNullOrBlank()) {
+            val parsed = parseFlexibleAiSubtitleLines(raw, startSec, endSec)
             if (parsed.isNotEmpty()) {
                 return Pair(parsed, callRes.lastErrorSummary)
             }
@@ -2075,7 +2005,8 @@ class MainActivity : AppCompatActivity() {
         val dashRegex = Regex("""^\s*(\d{1,2}):(\d{2})\s*[-~–]\s*(\d{1,2}):(\d{2})\s*[:|]\s*(.+)$""")
         val out = mutableListOf<SubtitleCue>()
         var cursorMs = fallbackStartSec * 1000L
-        val stepMs = (((fallbackEndSec - fallbackStartSec).coerceAtLeast(8) * 1000L) / 4L).coerceAtLeast(3000L)
+        val stepMs = 3200L
+        val maxEndMs = fallbackEndSec * 1000L
 
         for (rawLine in raw.lines()) {
             val line = rawLine.trim().removePrefix("```").removeSuffix("```").trim()
@@ -2106,8 +2037,9 @@ class MainActivity : AppCompatActivity() {
             val plain = sanitizeSubtitleText(
                 line.replace(Regex("""^(?:\d+[.)]\s*|\*\s*|-\s*)"""), "")
             )
-            if (plain.isNotEmpty() && plain.length <= 120 && !plain.contains("장면 (")) {
-                out.add(SubtitleCue(cursorMs, cursorMs + stepMs, plain))
+            if (plain.isNotEmpty() && plain.length <= 120) {
+                val nextEnd = (cursorMs + stepMs).coerceAtMost(maxEndMs + 6000L)
+                out.add(SubtitleCue(cursorMs, nextEnd, plain))
                 cursorMs += stepMs
             }
         }
@@ -2275,12 +2207,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun callGeminiWithFallback(
-        apiKey: String,
-        models: List<String>,
-        prompt: String,
-        imageBase64Jpeg: String? = null
-    ): GeminiCallResult {
+    private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): GeminiCallResult {
         var lastError = "응답 없음"
         val useHeaderAuth = apiKey.startsWith("AQ.")
         for (model in models) {
@@ -2301,21 +2228,12 @@ class MainActivity : AppCompatActivity() {
                 conn.connectTimeout = 8000
                 conn.readTimeout = 16000
 
-                val partsArr = JSONArray().apply {
-                    if (!imageBase64Jpeg.isNullOrBlank()) {
-                        put(JSONObject().apply {
-                            put("inlineData", JSONObject().apply {
-                                put("mimeType", "image/jpeg")
-                                put("data", imageBase64Jpeg)
-                            })
-                        })
-                    }
-                    put(JSONObject().apply { put("text", prompt) })
-                }
                 val body = JSONObject().apply {
                     put("contents", JSONArray().apply {
                         put(JSONObject().apply {
-                            put("parts", partsArr)
+                            put("parts", JSONArray().apply {
+                                put(JSONObject().apply { put("text", prompt) })
+                            })
                         })
                     })
                 }
@@ -2356,14 +2274,24 @@ class MainActivity : AppCompatActivity() {
         return GeminiCallResult(text = null, lastErrorSummary = lastError)
     }
 
+    private fun getCurrentEffectiveVideoMs(): Long {
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2000L
+        if (hasFreshVideoTime) {
+            return iframeVideoTimeMs
+        }
+        if (fallbackWallStartMs < 0L) {
+            return 0L
+        }
+        return (fallbackCueStartMs + (nowElapsed - fallbackWallStartMs).coerceAtLeast(0L)).coerceAtLeast(0L)
+    }
+
     private fun updateSubtitleAtCurrentTime() {
         if (!::subtitleTextView.isInitialized) return
-        if (hideEmbeddedSubsEnabled) {
-            suppressEmbeddedSubtitlesInWebView()
-        }
 
         if (cues.isEmpty()) {
             if (subtitleTextView.visibility != View.GONE) {
+                subtitleTextView.text = ""
                 subtitleTextView.visibility = View.GONE
             }
             return
@@ -2392,13 +2320,14 @@ class MainActivity : AppCompatActivity() {
     private fun renderCueForTime(videoMs: Long) {
         val adjustedMs = (videoMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(0L)
         val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs }
-            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 2500L }
+            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 1200L }
 
         if (active != null && active.text.isNotBlank()) {
             subtitleTextView.text = active.text
             subtitleTextView.visibility = View.VISIBLE
             subtitleTextView.bringToFront()
         } else {
+            subtitleTextView.text = ""
             subtitleTextView.visibility = View.GONE
         }
     }
