@@ -16,7 +16,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -35,6 +34,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -126,6 +126,15 @@ class MainActivity : AppCompatActivity() {
     private var lastAppliedEnglishQuery: String = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val safeExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        mainHandler.post {
+            isBusyWork = false
+            resetAutoCloseTimer()
+            toast("처리 중 오류: ${throwable.message ?: "알 수 없는 오류"}")
+        }
+    }
+    private val ioScope = CoroutineScope(Dispatchers.IO + safeExceptionHandler)
+
     private val tickRunnable = object : Runnable {
         override fun run() {
             updateSubtitleAtCurrentTime()
@@ -208,11 +217,10 @@ class MainActivity : AppCompatActivity() {
     private val geminiModelCandidates = listOf(
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-3.0-flash",
         "gemini-3.1-flash",
-        "gemini-3.1-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-4-hydrogen"
+        "gemini-3.1-flash-lite"
     )
 
     private val adKeywords = listOf(
@@ -331,6 +339,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun activateKoreanSubtitleOverlay(loadedCues: List<SubtitleCue>, labelPrefix: String) {
+        if (loadedCues.isEmpty()) return
         cues = loadedCues.sortedBy { it.startMs }
         hideEmbeddedSubsEnabled = true
         suppressEmbeddedSubtitlesInWebView()
@@ -882,7 +891,7 @@ class MainActivity : AppCompatActivity() {
 
                 isSearchConverting = true
                 lastConvertedKoreanInput = trimmed
-                CoroutineScope(Dispatchers.IO).launch {
+                ioScope.launch {
                     try {
                         val converted = translateKoreanToEnglishFreeOrGemini(trimmed)
                             ?.replace(Regex("""(?i)\b(anime|series|show)\b"""), "")
@@ -927,8 +936,8 @@ class MainActivity : AppCompatActivity() {
             val url = URL("https://api.mymemory.translated.net/get?q=$q&langpair=$fromLang|$toLang")
             val conn = url.openConnection() as HttpURLConnection
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-            conn.connectTimeout = 6000
-            conn.readTimeout = 7000
+            conn.connectTimeout = 4500
+            conn.readTimeout = 5000
             val body = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
             conn.disconnect()
             if (body.isBlank()) return null
@@ -1252,14 +1261,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePickedSubtitleFile(uri: Uri) {
-        CoroutineScope(Dispatchers.IO).launch {
+        ioScope.launch {
             try {
                 val inputStream = contentResolver.openInputStream(uri) ?: return@launch
                 val name = uri.lastPathSegment?.lowercase().orEmpty()
                 val parsed = parseAnySubtitleStream(name, inputStream)
                 withContext(Dispatchers.Main) {
-                    activateKoreanSubtitleOverlay(parsed, "로컬 자막")
-                    toast("자막 ${cues.size}줄 불러옴")
+                    if (parsed.isNotEmpty()) {
+                        activateKoreanSubtitleOverlay(parsed, "로컬 자막")
+                        toast("자막 ${cues.size}줄 불러옴")
+                    } else {
+                        toast("자막 내용을 읽을 수 없습니다.")
+                    }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -1425,8 +1438,8 @@ class MainActivity : AppCompatActivity() {
             val listUrl = URL("https://api.anissia.net/anime/list/0?q=$encoded")
             val conn = listUrl.openConnection() as HttpURLConnection
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-            conn.connectTimeout = 8000
-            conn.readTimeout = 8000
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
             val body = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
             conn.disconnect()
             if (body.isBlank()) return emptyList()
@@ -1447,61 +1460,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun hasAnissiaAnimeMatch(koreanQuery: String): String? =
-        searchAnissiaCandidates(koreanQuery).firstOrNull()?.subject
-
-    private fun fetchAniListTitleCandidates(englishTitle: String): List<String> {
-        val cleanQuery = cleanEnglishAnimeTitle(englishTitle)
-        if (cleanQuery.isBlank()) return emptyList()
-        return try {
-            val url = URL("https://graphql.anilist.co")
-            val conn = url.openConnection() as HttpURLConnection
-            conn.requestMethod = "POST"
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            conn.setRequestProperty("Accept", "application/json")
-            conn.doOutput = true
-            conn.connectTimeout = 6000
-            conn.readTimeout = 7000
-
-            val payload = JSONObject().apply {
-                put(
-                    "query",
-                    """
-                    query (${'$'}search: String) {
-                      Media(search: ${'$'}search, type: ANIME) {
-                        title {
-                          romaji
-                          english
-                          native
-                        }
-                      }
-                    }
-                    """.trimIndent()
-                )
-                put("variables", JSONObject().apply {
-                    put("search", cleanQuery)
-                })
-            }
-            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-            val raw = if (conn.responseCode == 200) conn.inputStream.bufferedReader().readText() else ""
-            conn.disconnect()
-            if (raw.isBlank()) return emptyList()
-
-            val titleObj = JSONObject(raw)
-                .optJSONObject("data")
-                ?.optJSONObject("Media")
-                ?.optJSONObject("title") ?: return emptyList()
-
-            listOf(
-                titleObj.optString("native").trim(),
-                titleObj.optString("english").trim(),
-                titleObj.optString("romaji").trim()
-            ).filter { it.isNotEmpty() }.distinct()
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
     private fun fetchSubtitleFromAnissia(
         manualQuery: String?,
         targetEpisode: Int,
@@ -1509,7 +1467,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
-        CoroutineScope(Dispatchers.IO).launch {
+        ioScope.launch {
             try {
                 val apiKey = prefs.getString("gemini_api_key", "").orEmpty().trim()
                 val sourceTitle = if (!manualQuery.isNullOrBlank()) {
@@ -1530,7 +1488,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val korKeyword = if (containsKorean(sourceTitle)) sourceTitle
-                else convertEnglishTitleToKorean(apiKey, sourceTitle)
+                else convertEnglishTitleToKoreanFast(apiKey, sourceTitle)
 
                 withContext(Dispatchers.Main) {
                     anissiaQueryInput.setText(korKeyword)
@@ -1583,13 +1541,13 @@ class MainActivity : AppCompatActivity() {
     private fun downloadAnissiaCaptionByAnimeNo(animeNo: Int, matchedSubject: String, targetEpisode: Int) {
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
-        CoroutineScope(Dispatchers.IO).launch {
+        ioScope.launch {
             try {
                 val capUrl = URL("https://api.anissia.net/anime/caption/animeNo/$animeNo")
                 val capConn = capUrl.openConnection() as HttpURLConnection
                 capConn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                capConn.connectTimeout = 8000
-                capConn.readTimeout = 8000
+                capConn.connectTimeout = 5000
+                capConn.readTimeout = 5000
                 val capJson = JSONObject(capConn.inputStream.bufferedReader().readText())
                 capConn.disconnect()
 
@@ -1642,16 +1600,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun fetchAndExtractSubtitleFromUrl(targetUrl: String, refererUrl: String? = null): List<SubtitleCue> {
+        if (targetUrl.isBlank() || (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://"))) {
+            return emptyList()
+        }
         return try {
             val conn = URL(targetUrl).openConnection() as HttpURLConnection
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-            if (!refererUrl.isNullOrBlank()) {
+            if (!refererUrl.isNullOrBlank() && (refererUrl.startsWith("http://") || refererUrl.startsWith("https://"))) {
                 conn.setRequestProperty("Referer", refererUrl)
             }
-            conn.connectTimeout = 10000
-            conn.readTimeout = 10000
-            val bytes = conn.inputStream.readBytes()
+            conn.connectTimeout = 7000
+            conn.readTimeout = 8000
+            val bytes = conn.inputStream.use { it.readBytes() }
             conn.disconnect()
 
             val directParsed = parseAnySubtitleStream(targetUrl.lowercase(), ByteArrayInputStream(bytes))
@@ -1665,9 +1626,9 @@ class MainActivity : AppCompatActivity() {
                 subConn.instanceFollowRedirects = true
                 subConn.setRequestProperty("User-Agent", "Mozilla/5.0")
                 subConn.setRequestProperty("Referer", targetUrl)
-                subConn.connectTimeout = 10000
-                subConn.readTimeout = 10000
-                val subBytes = subConn.inputStream.readBytes()
+                subConn.connectTimeout = 7000
+                subConn.readTimeout = 8000
+                val subBytes = subConn.inputStream.use { it.readBytes() }
                 subConn.disconnect()
                 val parsed = parseAnySubtitleStream(embeddedLink.lowercase(), ByteArrayInputStream(subBytes))
                 if (parsed.isNotEmpty()) return parsed
@@ -1683,24 +1644,24 @@ class MainActivity : AppCompatActivity() {
         val popupWebView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.allowFileAccess = true
+            settings.allowFileAccess = false
 
-            setDownloadListener { downloadUrl, userAgent, contentDisposition, mimetype, _ ->
+            // 휴대폰 저장소 저장 없이 메모리에서 직접 자막을 읽어 송출자막으로 적용
+            setDownloadListener { downloadUrl, _, _, _, _ ->
                 if (appliedInPopup) return@setDownloadListener
-                val guessedName = URLUtil.guessFileName(downloadUrl, contentDisposition, mimetype).lowercase()
-                CoroutineScope(Dispatchers.IO).launch {
-                    val parsed = fetchAndExtractSubtitleFromUrl(downloadUrl, this@apply.url)
-                    if (parsed.isNotEmpty()) {
-                        appliedInPopup = true
-                        withContext(Dispatchers.Main) {
-                            activateKoreanSubtitleOverlay(parsed, "자막다운 적용: $subject")
-                            toast("자막 다운로드 자동 적용 완료 (${parsed.size}줄)")
-                            resetAutoCloseTimer()
+                val currentReferer = this@apply.url
+                ioScope.launch {
+                    try {
+                        val parsed = fetchAndExtractSubtitleFromUrl(downloadUrl, currentReferer)
+                        if (parsed.isNotEmpty() && !appliedInPopup) {
+                            appliedInPopup = true
+                            withContext(Dispatchers.Main) {
+                                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
+                                toast("송출자막 즉시 적용 (${parsed.size}줄)")
+                                resetAutoCloseTimer()
+                            }
                         }
-                    } else if (guessedName.endsWith(".zip") || guessedName.endsWith(".ass") || guessedName.endsWith(".srt") || guessedName.endsWith(".smi")) {
-                        withContext(Dispatchers.Main) {
-                            toast("자막 파일($guessedName)을 열 수 없습니다. 파일 선택 버튼을 이용해 주세요.")
-                        }
+                    } catch (_: Exception) {
                     }
                 }
             }
@@ -1710,23 +1671,29 @@ class MainActivity : AppCompatActivity() {
                     val reqUrl = request?.url?.toString().orEmpty()
                     val lower = reqUrl.lowercase()
                     if (lower.endsWith(".zip") || lower.endsWith(".ass") || lower.endsWith(".srt") || lower.endsWith(".smi")) {
-                        CoroutineScope(Dispatchers.IO).launch {
-                            val parsed = fetchAndExtractSubtitleFromUrl(reqUrl, view?.url)
-                            if (parsed.isNotEmpty() && !appliedInPopup) {
-                                appliedInPopup = true
-                                withContext(Dispatchers.Main) {
-                                    activateKoreanSubtitleOverlay(parsed, "자막다운 적용: $subject")
-                                    toast("자막 자동 적용 완료 (${parsed.size}줄)")
-                                    resetAutoCloseTimer()
+                        val ref = view?.url
+                        ioScope.launch {
+                            try {
+                                val parsed = fetchAndExtractSubtitleFromUrl(reqUrl, ref)
+                                if (parsed.isNotEmpty() && !appliedInPopup) {
+                                    appliedInPopup = true
+                                    withContext(Dispatchers.Main) {
+                                        activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
+                                        toast("송출자막 즉시 적용 (${parsed.size}줄)")
+                                        resetAutoCloseTimer()
+                                    }
                                 }
+                            } catch (_: Exception) {
                             }
                         }
+                        return true
                     }
                     return false
                 }
 
                 override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                     super.onPageFinished(view, loadedUrl)
+                    if (appliedInPopup) return
                     view?.evaluateJavascript(
                         """
                         (function() {
@@ -1741,15 +1708,18 @@ class MainActivity : AppCompatActivity() {
                             val obj = JSONObject(cleaned)
                             val foundSub = obj.optString("subLink")
                             if (foundSub.startsWith("http") && !appliedInPopup) {
-                                CoroutineScope(Dispatchers.IO).launch {
-                                    val parsed = fetchAndExtractSubtitleFromUrl(foundSub, loadedUrl)
-                                    if (parsed.isNotEmpty() && !appliedInPopup) {
-                                        appliedInPopup = true
-                                        withContext(Dispatchers.Main) {
-                                            activateKoreanSubtitleOverlay(parsed, "애니시아 팝업: $subject")
-                                            toast("팝업에서 자막 ${parsed.size}줄 자동 적용 완료")
-                                            resetAutoCloseTimer()
+                                ioScope.launch {
+                                    try {
+                                        val parsed = fetchAndExtractSubtitleFromUrl(foundSub, loadedUrl)
+                                        if (parsed.isNotEmpty() && !appliedInPopup) {
+                                            appliedInPopup = true
+                                            withContext(Dispatchers.Main) {
+                                                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
+                                                toast("송출자막 즉시 적용 (${parsed.size}줄)")
+                                                resetAutoCloseTimer()
+                                            }
                                         }
+                                    } catch (_: Exception) {
                                     }
                                 }
                             }
@@ -1769,51 +1739,29 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun convertEnglishTitleToKorean(apiKey: String, engTitle: String): String {
+    private fun convertEnglishTitleToKoreanFast(apiKey: String, engTitle: String): String {
         val cleanedEng = cleanEnglishAnimeTitle(engTitle).ifBlank { engTitle.trim() }
         val lower = cleanedEng.lowercase()
 
         enToKoTitles.entries.firstOrNull { lower.contains(it.key) }?.let { return it.value }
         koToEnKeywords.entries.firstOrNull { lower.contains(it.value.lowercase()) }?.let { return it.key }
 
-        val candidateKoreanList = linkedSetOf<String>()
-
         if (apiKey.isNotBlank()) {
             val res = callGeminiWithFallback(
                 apiKey,
                 geminiModelCandidates,
-                "다음 애니메이션 영문 제목의 정확한 한국어 정식/대표 제목만 한 줄로 출력하세요(오역/설명/따옴표 금지): $cleanedEng"
+                "다음 애니메이션 영문 제목의 핵심 한국어 제목 1~3단어만 출력하세요(설명/따옴표 금지): $cleanedEng"
             )
-            val gemTitle = res.text?.lines()?.firstOrNull()?.trim()
-            if (isReasonableShortTranslation(gemTitle)) candidateKoreanList.add(gemTitle!!)
-        }
-
-        val aniListTitles = fetchAniListTitleCandidates(cleanedEng)
-        for (cand in aniListTitles) {
-            if (containsKorean(cand)) {
-                candidateKoreanList.add(cand)
-            } else {
-                val fromLang = if (cand.any { it.code in 0x3040..0x30FF || it.code in 0x4E00..0x9FFF }) "ja" else "en"
-                val tr = freeTranslateText(cand, fromLang = fromLang, toLang = "ko")
-                if (isReasonableShortTranslation(tr)) candidateKoreanList.add(tr!!)
-            }
+            val gemTitle = res.text?.lines()?.firstOrNull()?.replace(Regex("""["'()\[\]]"""), "")?.trim()
+            if (isReasonableShortTranslation(gemTitle)) return gemTitle!!
         }
 
         val freeKo = freeTranslateText(cleanedEng, fromLang = "en", toLang = "ko")
-        if (isReasonableShortTranslation(freeKo)) candidateKoreanList.add(freeKo!!)
+            ?.replace(Regex("""["'()\[\]]"""), "")
+            ?.trim()
+        if (isReasonableShortTranslation(freeKo)) return freeKo!!
 
-        for (candidate in candidateKoreanList) {
-            val normalized = candidate.replace(Regex("""["'()\[\]]"""), "").trim()
-            if (normalized.isBlank()) continue
-            hasAnissiaAnimeMatch(normalized)?.let { return normalized }
-            val shortHead = normalized.split(" ").take(2).joinToString(" ").trim()
-            if (shortHead.length >= 2 && shortHead != normalized) {
-                hasAnissiaAnimeMatch(shortHead)?.let { return shortHead }
-            }
-        }
-
-        return candidateKoreanList.firstOrNull()
-            ?: cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
+        return cleanedEng.split(" ").filter { it.length > 2 }.take(2).joinToString(" ")
     }
 
     private fun startGeminiFallbackTranslation() {
@@ -1827,7 +1775,7 @@ class MainActivity : AppCompatActivity() {
         isBusyWork = true
         mainHandler.removeCallbacks(autoCloseRunnable)
         setTranslationProgress(10)
-        translateJob = CoroutineScope(Dispatchers.IO).launch {
+        translateJob = ioScope.launch {
             try {
                 withContext(Dispatchers.Main) {
                     hideEmbeddedSubsEnabled = true
@@ -1968,8 +1916,8 @@ class MainActivity : AppCompatActivity() {
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
             conn.setRequestProperty("Referer", "https://fembucket.cc/")
             conn.setRequestProperty("Origin", "https://fembucket.cc")
-            conn.connectTimeout = 6000
-            conn.readTimeout = 7000
+            conn.connectTimeout = 5000
+            conn.readTimeout = 6000
             val text = if (conn.responseCode == 200) {
                 conn.inputStream.bufferedReader().readText()
             } else {
@@ -2084,7 +2032,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun callGeminiWithFallback(apiKey: String, models: List<String>, prompt: String): GeminiCallResult {
-        var lastErr = "응답 없음"
+        var firstMeaningfulErr = "응답 없음"
         for (model in models) {
             try {
                 val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
@@ -2092,8 +2040,8 @@ class MainActivity : AppCompatActivity() {
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 conn.doOutput = true
-                conn.connectTimeout = 10000
-                conn.readTimeout = 20000
+                conn.connectTimeout = 8000
+                conn.readTimeout = 16000
 
                 val body = JSONObject().apply {
                     put("contents", JSONArray().apply {
@@ -2119,7 +2067,7 @@ class MainActivity : AppCompatActivity() {
                     if (!text.isNullOrBlank()) {
                         return GeminiCallResult(text = text, lastErrorSummary = "OK ($model)")
                     }
-                    lastErr = "$model 빈 응답"
+                    if (firstMeaningfulErr == "응답 없음") firstMeaningfulErr = "$model 빈 응답"
                 } else {
                     val errRaw = try {
                         conn.errorStream?.bufferedReader()?.readText().orEmpty()
@@ -2132,13 +2080,20 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {
                         ""
                     }
-                    lastErr = "HTTP $code ($model)${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}"
+                    val formatted = "HTTP $code ($model)${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}"
+                    if (code != 404 && code != 503 && firstMeaningfulErr == "응답 없음") {
+                        firstMeaningfulErr = formatted
+                    } else if (firstMeaningfulErr == "응답 없음") {
+                        firstMeaningfulErr = formatted
+                    }
                 }
             } catch (e: Exception) {
-                lastErr = "$model 예외: ${e.message}"
+                if (firstMeaningfulErr == "응답 없음") {
+                    firstMeaningfulErr = "$model 예외: ${e.message}"
+                }
             }
         }
-        return GeminiCallResult(text = null, lastErrorSummary = lastErr)
+        return GeminiCallResult(text = null, lastErrorSummary = firstMeaningfulErr)
     }
 
     private fun updateSubtitleAtCurrentTime() {
