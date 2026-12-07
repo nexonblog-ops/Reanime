@@ -43,10 +43,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.InputStream
-import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -102,9 +100,8 @@ class MainActivity : AppCompatActivity() {
     private var isFullscreenMode: Boolean = false
 
     private var syncOffsetSec: Double = 0.0
-    private var fontSizeSp: Float = 17f
-    // 세로 모드에서도 영상 하단(영어 자막 위치) 근처에 뜨도록 기본 마진 설정
-    private var verticalMarginPx: Int = 520
+    private var fontSizeSp: Float = 16f
+    private var verticalMarginPx: Int = 460
     private var autoCloseSeconds: Int = 3
     private var autoCloseEnabled: Boolean = true
 
@@ -116,6 +113,7 @@ class MainActivity : AppCompatActivity() {
     private var isBusyWork: Boolean = false
     private var webTrackFetchCallback: ((String) -> Unit)? = null
     private var hideEmbeddedSubsEnabled: Boolean = false
+    private var noTimeFallbackStartMs: Long = -1L
 
     private val capturedTrackUrls = ConcurrentHashMap<String, Long>()
     @Volatile
@@ -264,10 +262,13 @@ class MainActivity : AppCompatActivity() {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).roundToInt()
 
+    private fun defaultMarginForOrientation(fullscreen: Boolean): Int =
+        if (fullscreen) dp(36) else dp(172)
+
     private fun loadSavedSettings() {
         syncOffsetSec = prefs.getFloat("sync_sec", 0f).toDouble()
-        fontSizeSp = prefs.getFloat("font_sp", 17f)
-        verticalMarginPx = prefs.getInt("pos_y_px", 520)
+        fontSizeSp = prefs.getFloat("font_sp", 16f)
+        verticalMarginPx = prefs.getInt("pos_y_px", defaultMarginForOrientation(false))
         autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
         autoCloseEnabled = prefs.getBoolean("auto_close_enabled", true)
     }
@@ -286,6 +287,7 @@ class MainActivity : AppCompatActivity() {
         cues = emptyList()
         hideEmbeddedSubsEnabled = false
         iframeVideoTimeMs = -1L
+        noTimeFallbackStartMs = -1L
         subtitleTextView.text = ""
         subtitleTextView.visibility = View.GONE
         setTranslationProgress(0)
@@ -353,8 +355,10 @@ class MainActivity : AppCompatActivity() {
         if (cleaned.isEmpty()) return
 
         cues = cleaned
+        noTimeFallbackStartMs = cleaned.first().startMs
         hideEmbeddedSubsEnabled = true
         suppressEmbeddedSubtitlesInWebView()
+        applySubtitleMargin()
         refreshStatusLabel()
         statusTextView.text = "$labelPrefix (${cues.size}줄 적용됨) | 싱크 ${String.format("%+.1fs", syncOffsetSec)}"
         updateSubtitleAtCurrentTime()
@@ -416,8 +420,8 @@ class MainActivity : AppCompatActivity() {
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setShadowLayer(8f, 0f, 0f, Color.BLACK)
-            setBackgroundColor(Color.parseColor("#D8000000"))
-            setPadding(24, 10, 24, 10)
+            setBackgroundColor(Color.parseColor("#CC000000"))
+            setPadding(20, 6, 20, 6)
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -427,11 +431,11 @@ class MainActivity : AppCompatActivity() {
         val subParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply {
-            bottomMargin = verticalMarginPx
-            leftMargin = 24
-            rightMargin = 24
+            topMargin = verticalMarginPx
+            leftMargin = 20
+            rightMargin = 20
         }
         rootLayout.addView(subtitleTextView, subParams)
 
@@ -532,6 +536,7 @@ class MainActivity : AppCompatActivity() {
             resetAutoCloseTimer()
             cues = emptyList()
             hideEmbeddedSubsEnabled = false
+            noTimeFallbackStartMs = -1L
             subtitleTextView.text = ""
             subtitleTextView.visibility = View.GONE
             setTranslationProgress(0)
@@ -623,7 +628,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, 0)
         }
         fontLine.addView(resettableWeightLabel("폰트 크기(초기화)") {
-            fontSizeSp = 17f
+            fontSizeSp = 16f
             subtitleTextView.textSize = fontSizeSp
             saveSettings()
             refreshStatusLabel()
@@ -649,20 +654,28 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, 0)
         }
         posLine.addView(resettableWeightLabel("자막 위치(초기화)") {
-            verticalMarginPx = if (isFullscreenMode) 90 else 520
+            verticalMarginPx = defaultMarginForOrientation(isFullscreenMode)
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
             toast("자막 위치가 영상 자막 위치로 초기화되었습니다.")
         })
         posLine.addView(weightedMiniBtn("위치(▲)") {
-            verticalMarginPx = (verticalMarginPx + 36).coerceAtMost(1100)
+            verticalMarginPx = if (isFullscreenMode) {
+                (verticalMarginPx + 24).coerceAtMost(600)
+            } else {
+                (verticalMarginPx - 24).coerceAtLeast(24)
+            }
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
         })
         posLine.addView(weightedMiniBtn("위치(▼)") {
-            verticalMarginPx = (verticalMarginPx - 36).coerceAtLeast(16)
+            verticalMarginPx = if (isFullscreenMode) {
+                (verticalMarginPx - 24).coerceAtLeast(12)
+            } else {
+                (verticalMarginPx + 24).coerceAtMost(900)
+            }
             applySubtitleMargin()
             saveSettings()
             refreshStatusLabel()
@@ -738,6 +751,7 @@ class MainActivity : AppCompatActivity() {
 
         selectPage(1)
         setContentView(rootLayout)
+        applySubtitleMargin()
         refreshStatusLabel()
     }
 
@@ -745,8 +759,8 @@ class MainActivity : AppCompatActivity() {
         val wasFullscreen = isFullscreenMode
         isFullscreenMode = fullscreen
         if (fullscreen) {
-            if (!wasFullscreen && verticalMarginPx > 220) {
-                verticalMarginPx = 90
+            if (!wasFullscreen) {
+                verticalMarginPx = defaultMarginForOrientation(true)
                 applySubtitleMargin()
             }
             toggleBtn.textSize = 13f
@@ -763,8 +777,8 @@ class MainActivity : AppCompatActivity() {
                 rightMargin = dp(10)
             }
         } else {
-            if (wasFullscreen && verticalMarginPx < 220) {
-                verticalMarginPx = 520
+            if (wasFullscreen) {
+                verticalMarginPx = defaultMarginForOrientation(false)
                 applySubtitleMargin()
             }
             toggleBtn.textSize = 16f
@@ -862,9 +876,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySubtitleMargin() {
         val params = subtitleTextView.layoutParams as FrameLayout.LayoutParams
-        params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        params.topMargin = 0
-        params.bottomMargin = verticalMarginPx
+        if (isFullscreenMode) {
+            params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            params.topMargin = 0
+            params.bottomMargin = verticalMarginPx
+        } else {
+            params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            params.bottomMargin = 0
+            params.topMargin = verticalMarginPx
+        }
         subtitleTextView.layoutParams = params
     }
 
@@ -1662,6 +1682,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun openPopupSubtitleExtractor(url: String, subject: String) {
         var appliedInPopup = false
+        var popupDialog: AlertDialog? = null
+
+        val onSubtitleApplied: (List<SubtitleCue>) -> Unit = { parsed ->
+            if (parsed.isNotEmpty() && !appliedInPopup) {
+                appliedInPopup = true
+                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
+                toast("송출자막 즉시 적용 (${parsed.size}줄)")
+                popupDialog?.dismiss()
+                resetAutoCloseTimer()
+            }
+        }
+
         val popupWebView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -1673,13 +1705,8 @@ class MainActivity : AppCompatActivity() {
                 ioScope.launch {
                     try {
                         val parsed = fetchAndExtractSubtitleFromUrl(downloadUrl, currentReferer)
-                        if (parsed.isNotEmpty() && !appliedInPopup) {
-                            appliedInPopup = true
-                            withContext(Dispatchers.Main) {
-                                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
-                                toast("송출자막 즉시 적용 (${parsed.size}줄)")
-                                resetAutoCloseTimer()
-                            }
+                        if (parsed.isNotEmpty()) {
+                            withContext(Dispatchers.Main) { onSubtitleApplied(parsed) }
                         }
                     } catch (_: Exception) {
                     }
@@ -1695,13 +1722,8 @@ class MainActivity : AppCompatActivity() {
                         ioScope.launch {
                             try {
                                 val parsed = fetchAndExtractSubtitleFromUrl(reqUrl, ref)
-                                if (parsed.isNotEmpty() && !appliedInPopup) {
-                                    appliedInPopup = true
-                                    withContext(Dispatchers.Main) {
-                                        activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
-                                        toast("송출자막 즉시 적용 (${parsed.size}줄)")
-                                        resetAutoCloseTimer()
-                                    }
+                                if (parsed.isNotEmpty()) {
+                                    withContext(Dispatchers.Main) { onSubtitleApplied(parsed) }
                                 }
                             } catch (_: Exception) {
                             }
@@ -1731,13 +1753,8 @@ class MainActivity : AppCompatActivity() {
                                 ioScope.launch {
                                     try {
                                         val parsed = fetchAndExtractSubtitleFromUrl(foundSub, loadedUrl)
-                                        if (parsed.isNotEmpty() && !appliedInPopup) {
-                                            appliedInPopup = true
-                                            withContext(Dispatchers.Main) {
-                                                activateKoreanSubtitleOverlay(parsed, "송출자막: $subject")
-                                                toast("송출자막 즉시 적용 (${parsed.size}줄)")
-                                                resetAutoCloseTimer()
-                                            }
+                                        if (parsed.isNotEmpty()) {
+                                            withContext(Dispatchers.Main) { onSubtitleApplied(parsed) }
                                         }
                                     } catch (_: Exception) {
                                     }
@@ -1751,7 +1768,7 @@ class MainActivity : AppCompatActivity() {
             loadUrl(url)
         }
 
-        AlertDialog.Builder(this)
+        popupDialog = AlertDialog.Builder(this)
             .setTitle("자막 제작자 사이트 ($subject)")
             .setView(popupWebView)
             .setOnDismissListener { resetAutoCloseTimer() }
@@ -2156,6 +2173,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (iframeVideoTimeMs >= 0L) {
+            noTimeFallbackStartMs = -1L
             renderCueForTime(iframeVideoTimeMs)
             return
         }
@@ -2170,9 +2188,13 @@ class MainActivity : AppCompatActivity() {
         webView.evaluateJavascript(js) { res ->
             val videoMs = res?.toLongOrNull() ?: -1L
             if (videoMs >= 0L) {
+                noTimeFallbackStartMs = -1L
                 renderCueForTime(videoMs)
             } else {
-                renderCueForTime(cues.first().startMs)
+                if (noTimeFallbackStartMs < 0L) {
+                    noTimeFallbackStartMs = cues.first().startMs
+                }
+                renderCueForTime(noTimeFallbackStartMs)
             }
         }
     }
@@ -2180,7 +2202,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderCueForTime(videoMs: Long) {
         val adjustedMs = (videoMs + (syncOffsetSec * 1000.0).toLong()).coerceAtLeast(0L)
         val active = cues.firstOrNull { adjustedMs in it.startMs..it.endMs }
-            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 3500L }
+            ?: cues.minByOrNull { abs(it.startMs - adjustedMs) }?.takeIf { abs(it.startMs - adjustedMs) <= 2500L }
 
         if (active != null && active.text.isNotBlank()) {
             subtitleTextView.text = active.text
