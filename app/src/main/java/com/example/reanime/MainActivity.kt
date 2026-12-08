@@ -41,6 +41,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -88,7 +89,8 @@ private data class SavedSubtitleEntry(
     val episode: Int,
     val label: String,
     val savedAtMs: Long,
-    val cues: List<SubtitleCue>
+    val cues: List<SubtitleCue>,
+    val syncSec: Double = 0.0
 )
 
 class MainActivity : AppCompatActivity() {
@@ -370,8 +372,6 @@ class MainActivity : AppCompatActivity() {
             .apply()
     }
 
-    // --- 자막 저장 (최대 10개 FIFO: 11번째 저장 시 맨 먼저 본/저장한 자막 삭제) ---
-
     private fun loadSavedSubtitleEntries(): MutableList<SavedSubtitleEntry> {
         val raw = prefs.getString("saved_subtitles_v1", null).orEmpty()
         if (raw.isBlank()) return mutableListOf()
@@ -400,7 +400,8 @@ class MainActivity : AppCompatActivity() {
                             episode = obj.optInt("ep", 1),
                             label = obj.optString("label", "저장자막"),
                             savedAtMs = obj.optLong("ts", 0L),
-                            cues = parsedCues
+                            cues = parsedCues,
+                            syncSec = obj.optDouble("sync", 0.0)
                         )
                     )
                 }
@@ -441,6 +442,7 @@ class MainActivity : AppCompatActivity() {
                         put("label", entry.label)
                         put("ts", entry.savedAtMs)
                         put("cues", cuesArr)
+                        put("sync", entry.syncSec)
                     }
                 )
             }
@@ -468,7 +470,8 @@ class MainActivity : AppCompatActivity() {
                 episode = epForSave,
                 label = label,
                 savedAtMs = System.currentTimeMillis(),
-                cues = valid
+                cues = valid,
+                syncSec = syncOffsetSec
             )
         )
         while (currentList.size > maxSavedSubtitles) {
@@ -489,7 +492,6 @@ class MainActivity : AppCompatActivity() {
             toast("저장된 자막이 없습니다. (최대 ${maxSavedSubtitles}개 자동 저장)")
             return
         }
-        // 최근 본 순서가 위쪽에 오도록 표시하되, FIFO 삭제는 가장 먼저 저장된(리스트 앞쪽) 항목부터 삭제됨
         val displayList = entries.asReversed()
         val labels = displayList.map { item ->
             "${item.title} ${item.episode}화 (${item.cues.size}줄 · ${item.label})"
@@ -501,13 +503,15 @@ class MainActivity : AppCompatActivity() {
                 val chosen = displayList[which]
                 currentTitle = chosen.title
                 currentEpisodeNum = chosen.episode
+                syncOffsetSec = chosen.syncSec
+                saveSettings()
                 activateKoreanSubtitleOverlay(
                     loadedCues = chosen.cues,
                     labelPrefix = "저장자막: ${chosen.title} ${chosen.episode}화",
                     hideEmbeddedAfterApply = true,
                     recordInHistory = false
                 )
-                toast("저장된 자막 불러옴 (${chosen.cues.size}줄)")
+                toast("저장된 자막 불러옴 (${chosen.cues.size}줄, 싱크 ${String.format("%+.1fs", syncOffsetSec)})")
                 resetAutoCloseTimer()
             }
             .setNeutralButton("전체 삭제") { _, _ ->
@@ -521,12 +525,9 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // --- 호칭/이름 자연 보정 (-yan, -san, -kun, -chan, -sama, -sensei, -senpai 등) ---
-
     private fun normalizeHonorificsInKorean(text: String): String {
         if (text.isBlank()) return text
         var out = text
-        // 예: "Omu-yan" -> "오무양", "Omu-san" -> "오무상", "Omu-kun" -> "오무군", "Omu-chan" -> "오무짱"
         out = out.replace(Regex("""\b([A-Za-z]+)-(yan)\b""", RegexOption.IGNORE_CASE)) { m ->
             "${m.groupValues[1]}양"
         }
@@ -548,7 +549,6 @@ class MainActivity : AppCompatActivity() {
         out = out.replace(Regex("""\b([A-Za-z]+)-(senpai)\b""", RegexOption.IGNORE_CASE)) { m ->
             "${m.groupValues[1]} 선배"
         }
-        // 이미 한글로 변환된 경우에도 불필요한 하이픈 호칭 표기 정리
         out = out.replace(Regex("""([가-힣]+)-(양|상|군|짱|님)\b""")) { m ->
             "${m.groupValues[1]}${m.groupValues[2]}"
         }
@@ -718,7 +718,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         mainHandler.post {
-            applySubtitleMarginForState(isFullscreenMode)
+            val landscapeNow = isFullscreenMode ||
+                resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            if (::subtitleTextView.isInitialized) {
+                subtitleTextView.textSize = fontSizeSp
+            }
+            applySubtitleMarginForState(landscapeNow)
             if (isFinal) {
                 refreshStatusLabel()
                 val validCount = cues.count { it.text.isNotBlank() }
@@ -926,7 +931,6 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 검은 테두리 박스 없이 깔끔한 외곽선 자막만 표시
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setBackgroundColor(Color.TRANSPARENT)
@@ -1301,7 +1305,6 @@ class MainActivity : AppCompatActivity() {
                 dp(36),
                 Gravity.BOTTOM or Gravity.END
             ).apply {
-                // 전체화면 하단 축소/컨트롤 버튼과 겹치지 않도록 위로 이동
                 bottomMargin = dp(64)
                 rightMargin = dp(14)
             }
@@ -1405,11 +1408,14 @@ class MainActivity : AppCompatActivity() {
     private fun applySubtitleMarginForState(landscapeOrFullscreen: Boolean) {
         if (!::subtitleTextView.isInitialized) return
         val params = subtitleTextView.layoutParams as FrameLayout.LayoutParams
+        val maxHeightPx = resources.displayMetrics.heightPixels.coerceAtLeast(400)
         if (landscapeOrFullscreen) {
+            landscapeMarginPx = landscapeMarginPx.coerceIn(12, (maxHeightPx * 0.45f).roundToInt().coerceAtLeast(48))
             params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             params.topMargin = 0
             params.bottomMargin = landscapeMarginPx
         } else {
+            portraitMarginPx = portraitMarginPx.coerceIn(60, (maxHeightPx * 0.72f).roundToInt().coerceAtLeast(120))
             params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             params.bottomMargin = 0
             params.topMargin = portraitMarginPx
@@ -2558,15 +2564,23 @@ class MainActivity : AppCompatActivity() {
                 var extractedCues: List<SubtitleCue> = emptyList()
                 var detectedLangLabel = "자막"
 
-                val domTrackRaw = extractCuesFromVideoTextTracks()
-                if (domTrackRaw.isNotBlank()) {
-                    val parsed = parseSrtOrVtt(domTrackRaw)
-                    if (isValidSubtitleList(parsed)) {
-                        extractedCues = parsed
+                repeat(3) { attempt ->
+                    if (attempt > 0) {
+                        withContext(Dispatchers.Main) {
+                            injectAllFramesHook(webView)
+                        }
+                        delay(350L)
                     }
-                }
 
-                if (extractedCues.isEmpty()) {
+                    val domTrackRaw = extractCuesFromVideoTextTracks()
+                    if (domTrackRaw.isNotBlank()) {
+                        val parsed = parseSrtOrVtt(domTrackRaw)
+                        if (isValidSubtitleList(parsed)) {
+                            extractedCues = parsed
+                            return@repeat
+                        }
+                    }
+
                     val sortedTracks = capturedTracks.values
                         .filter { isAllowedTargetTrackLang(it.langHint) }
                         .sortedWith(
@@ -2598,6 +2612,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                    if (extractedCues.isNotEmpty()) return@repeat
                 }
 
                 if (extractedCues.isEmpty()) {
@@ -2759,7 +2774,8 @@ class MainActivity : AppCompatActivity() {
             if (!quotaExhaustedInSession) {
                 val prompt = """
                     다음 애니메이션 자막($sourceLangLabel)을 실제 한국 애니메이션 더빙처럼 자연스러운 구어체 한국어로 번역해 주세요.
-                    - 딱딱한 직역이나 기계적인 존댓말(~합니다, ~셨죠)을 피하고, 대사 흐름과 감정에 맞는 자연스러운 구어체로 옮기세요.
+                    - 친구, 또래, 친근한 사이끼리의 대화는 딱딱한 존댓말(~요, ~네요, ~세요, ~습니다, ~합니다, ~셨죠) 대신 자연스러운 반말과 편한 구어체로 번역하세요.
+                    - 문맥상 상하관계가 명확하거나 공적인 상황·격식 있는 대사만 존댓말을 유지하고, 일상 대화·티키타카·감정 표현은 반말을 기본으로 하세요.
                     - 인명 뒤에 붙는 호칭(예: Omu-yan, Omu-san, -kun, -chan 등)은 원문의 이름과 호칭 뉘앙스를 살려 '이름+존칭'(예: 오무양, 오무상 등)으로 자연스럽게 이어 주세요. 인명 호칭 외의 다른 단어는 억지로 바꾸지 마세요.
                     - 짧은 감탄사나 추임새(어?, 야, 뭐야, 진짜?, 다행이다, 미안, 됐어 등)도 자연스럽게 살려 주세요.
                     - 일본어 인명은 반드시 '성 + 이름' 순서로 표기하세요.
