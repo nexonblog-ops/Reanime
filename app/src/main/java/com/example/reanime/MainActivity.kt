@@ -946,7 +946,7 @@ class MainActivity : AppCompatActivity() {
                     evaluateJavascript("window.__reanimeScanDoc && window.__reanimeScanDoc();", null)
                     if (cues.isNotEmpty()) {
                         val nowElapsed = SystemClock.elapsedRealtime()
-                        val hasFresh = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 4500L
+                        val hasFresh = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 10000L
                         if (!hasFresh && fallbackWallStartMs >= 0L) {
                             val currentSim = fallbackCueStartMs + (nowElapsed - fallbackWallStartMs).coerceAtLeast(0L)
                             resetFallbackClock(currentSim)
@@ -1447,55 +1447,17 @@ class MainActivity : AppCompatActivity() {
     private fun applySubtitlePositionInVideo(landscapeOrFullscreen: Boolean) {
         if (!::subtitleTextView.isInitialized || !::rootLayout.isInitialized) return
         val params = subtitleTextView.layoutParams as FrameLayout.LayoutParams
-        val rootW = rootLayout.width.coerceAtLeast(resources.displayMetrics.widthPixels)
         val rootH = rootLayout.height.coerceAtLeast(resources.displayMetrics.heightPixels)
 
-        val nowElapsed = SystemClock.elapsedRealtime()
-        val hasRect = !landscapeOrFullscreen &&
-            videoRectBottomPx > videoRectTopPx + dp(60) &&
-            (nowElapsed - lastVideoRectUpdateMs) <= 3500L
-
         val bottomOffset = currentVerticalMarginPx(landscapeOrFullscreen)
-            .coerceIn(dp(6), dp(260))
+            .coerceIn(dp(8), (rootH * 0.45f).roundToInt().coerceAtLeast(dp(48)))
 
-        if (landscapeOrFullscreen || customView != null) {
-            params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            params.topMargin = 0
-            params.bottomMargin = bottomOffset.coerceAtMost((rootH * 0.45f).roundToInt())
-            params.leftMargin = dp(12)
-            params.rightMargin = dp(12)
-            videoRectVisible = true
-        } else if (hasRect) {
-            val clampedTop = videoRectTopPx.coerceIn(0f, rootH.toFloat())
-            val clampedBottom = videoRectBottomPx.coerceIn(0f, rootH.toFloat())
-            val visibleVideoHeight = clampedBottom - clampedTop
-            // 세로 화면에서 플레이어 영역이 일부만 보여도 자막이 사라지지 않도록 여유 확보
-            val isMostlyOnScreen = visibleVideoHeight >= dp(60) && clampedBottom > dp(30) && clampedTop < rootH - dp(20)
-            videoRectVisible = isMostlyOnScreen
-
-            val targetBottomMargin = ((rootH - clampedBottom) + bottomOffset)
-                .roundToInt()
-                .coerceIn(dp(12), (rootH - dp(50)).coerceAtLeast(dp(24)))
-
-            params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            params.topMargin = 0
-            params.bottomMargin = targetBottomMargin
-            val leftPad = if (videoRectLeftPx >= 0f) videoRectLeftPx.roundToInt().coerceAtLeast(dp(10)) else dp(10)
-            val rightPad = if (videoRectRightPx > 0f) (rootW - videoRectRightPx).roundToInt().coerceAtLeast(dp(10)) else dp(10)
-            params.leftMargin = leftPad.coerceAtMost(rootW / 3)
-            params.rightMargin = rightPad.coerceAtMost(rootW / 3)
-        } else {
-            val defaultVideoBottom = (rootW * 9f / 16f).coerceIn(dp(170).toFloat(), (rootH * 0.42f))
-            val fallbackBottomMargin = ((rootH - defaultVideoBottom) + bottomOffset)
-                .roundToInt()
-                .coerceIn(dp(24), (rootH - dp(50)).coerceAtLeast(dp(48)))
-            videoRectVisible = true
-            params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            params.topMargin = 0
-            params.bottomMargin = fallbackBottomMargin
-            params.leftMargin = dp(10)
-            params.rightMargin = dp(10)
-        }
+        videoRectVisible = true
+        params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        params.topMargin = 0
+        params.bottomMargin = bottomOffset
+        params.leftMargin = dp(12)
+        params.rightMargin = dp(12)
         subtitleTextView.layoutParams = params
     }
 
@@ -1765,19 +1727,17 @@ class MainActivity : AppCompatActivity() {
                 observedDomCaptions.clear()
                 capturedVideoStreamUrl = ""
                 capturedVideoReferer = ""
-                iframeVideoTimeMs = -1L
-                iframeVideoDurationMs = -1L
-                iframeVideoPaused = false
-                lastVideoTimeUpdateElapsedMs = 0L
-                liveOriginalCueText = ""
-                lastLiveCueEventElapsedMs = 0L
                 lastConvertedKoreanInput = ""
                 lastAppliedEnglishQuery = ""
                 guessTitleFromUrl(url)?.let { guessed ->
                     if (guessed.isNotBlank() && guessed != lastTrackedTitleKey) {
                         lastTrackedTitleKey = guessed
                         currentTitle = guessed
-                        clearSubtitlesForNewAnime(guessed)
+                        if (cues.isEmpty()) {
+                            clearSubtitlesForNewAnime(guessed)
+                        } else if (::anissiaQueryInput.isInitialized) {
+                            anissiaQueryInput.setText(cleanEnglishAnimeTitle(guessed))
+                        }
                     }
                 }
             }
@@ -2169,7 +2129,11 @@ class MainActivity : AppCompatActivity() {
                     if (normKey.isNotEmpty() && normKey != lastTrackedTitleKey) {
                         lastTrackedTitleKey = normKey
                         currentTitle = cleanTitle
-                        clearSubtitlesForNewAnime(cleanTitle)
+                        if (cues.isEmpty()) {
+                            clearSubtitlesForNewAnime(cleanTitle)
+                        } else if (::anissiaQueryInput.isInitialized) {
+                            anissiaQueryInput.setText(cleanTitle)
+                        }
                     } else if (cleanTitle.isNotEmpty()) {
                         currentTitle = cleanTitle
                     }
@@ -3093,7 +3057,7 @@ class MainActivity : AppCompatActivity() {
         sourceLangLabel: String
     ) {
         val total = sourceCues.size
-        val chunkSize = 40
+        val chunkSize = 35
         val chunks = mutableListOf<Pair<Int, List<SubtitleCue>>>()
         var startIdx = 0
         while (startIdx < total) {
@@ -3103,7 +3067,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val translatedByIndex = Array<SubtitleCue?>(total) { null }
-        val semaphore = Semaphore(4)
+        val semaphore = Semaphore(5)
         var completedChunks = 0
         var quotaExhaustedInSession = false
 
@@ -3122,13 +3086,13 @@ class MainActivity : AppCompatActivity() {
 
                     val prompt = """
                         당신은 애니메이션 자막 전문 한국어 번역가입니다($sourceLangLabel -> 한국어).
-                        입력 JSON 배열의 각 항목("id", "src")을 자연스러운 한국어 대화체로 번역해 JSON 배열로만 출력하세요.
+                        입력 JSON 배열의 각 항목("id", "src")을 자연스러운 한국어 구어체 대화로 번역해 JSON 배열로만 출력하세요.
                         출력 형식: [{"id":0,"ko":"..."},{"id":1,"ko":"..."}]
 
-                        [번역 원칙]
-                        1. 딱딱한 직역 대신 실제 애니메이션 대사처럼 자연스러운 구어체(반말/일상 말투)로 다듬으세요.
+                        [번역 규칙]
+                        1. 번역투나 어색한 직역을 피하고, 실제 애니메이션 대사처럼 자연스러운 한국어 말투(반말·대화 호흡·감정선)로 번역하세요.
                         2. 일본어 인명은 '성 이름' 순서를 유지하고, 인명 뒤 호칭(-san/-kun/-chan/-sama)은 '이름+상/군/짱/님'으로 자연스럽게 연결하세요.
-                        3. 마크다운 코드블록, 설명, 아랍어, 한자·영어 원문 섞기를 금지하고 모든 "id"(${0}..${chunk.size - 1})를 빠짐없이 포함하세요.
+                        3. 마크다운 코드블록, 설명, 아랍어, 외국어 원문 병기를 금지하고 모든 "id"(${0}..${chunk.size - 1})를 빠짐없이 포함하세요.
 
                         입력:
                         $payloadArray
@@ -3142,7 +3106,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (!callRes.text.isNullOrBlank()) {
                             parsedMap = parseIndexedTranslations(callRes.text, chunk.size)
-                            if (parsedMap.size < (chunk.size * 0.7).toInt() && !quotaExhaustedInSession) {
+                            if (parsedMap.size < (chunk.size * 0.75).toInt() && !quotaExhaustedInSession) {
                                 val retryRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
                                 if (retryRes.isQuotaExceeded) quotaExhaustedInSession = true
                                 if (!retryRes.text.isNullOrBlank()) {
@@ -3311,7 +3275,7 @@ class MainActivity : AppCompatActivity() {
         if (!::subtitleTextView.isInitialized) return
 
         val nowElapsed = SystemClock.elapsedRealtime()
-        if ((hideEmbeddedSubsEnabled || cues.isNotEmpty()) && (nowElapsed - lastSuppressElapsedMs) >= 600L) {
+        if ((hideEmbeddedSubsEnabled || cues.isNotEmpty()) && (nowElapsed - lastSuppressElapsedMs) >= 700L) {
             lastSuppressElapsedMs = nowElapsed
             suppressEmbeddedSubtitlesInWebView()
         }
@@ -3320,7 +3284,7 @@ class MainActivity : AppCompatActivity() {
             resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         applySubtitlePositionInVideo(landscapeNow)
 
-        if (cues.isEmpty() || !videoRectVisible) {
+        if (cues.isEmpty()) {
             if (subtitleTextView.visibility != View.GONE) {
                 subtitleTextView.text = ""
                 subtitleTextView.visibility = View.GONE
@@ -3328,16 +3292,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 4500L
+        val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 10000L
         if (hasFreshVideoTime) {
             renderCueForTime(iframeVideoTimeMs)
             return
         }
 
-        if (iframeVideoPaused) {
-            if (iframeVideoTimeMs >= 0L) {
-                renderCueForTime(iframeVideoTimeMs)
-            }
+        if (iframeVideoPaused && iframeVideoTimeMs >= 0L) {
+            renderCueForTime(iframeVideoTimeMs)
             return
         }
 
@@ -3357,19 +3319,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderCueForTime(videoMs: Long) {
-        if (!videoRectVisible) {
-            if (subtitleTextView.visibility != View.GONE) {
-                subtitleTextView.text = ""
-                subtitleTextView.visibility = View.GONE
-            }
-            return
-        }
-
+        if (!::subtitleTextView.isInitialized) return
         val offsetMs = (syncOffsetSec * 1000.0).toLong()
         val adjustedMs = (videoMs + offsetMs).coerceAtLeast(0L)
 
         val active = cues.firstOrNull { cue ->
-            cue.text.isNotBlank() && adjustedMs >= cue.startMs && adjustedMs <= cue.endMs
+            cue.text.isNotBlank() && adjustedMs >= cue.startMs && adjustedMs <= (cue.endMs + 250L)
         }
 
         if (active != null) {
@@ -3381,7 +3336,9 @@ class MainActivity : AppCompatActivity() {
             }
             subtitleTextView.bringToFront()
         } else {
-            if (subtitleTextView.visibility != View.GONE) {
+            val nowElapsed = SystemClock.elapsedRealtime()
+            val hasRecentCue = (nowElapsed - lastLiveCueEventElapsedMs) <= 350L && liveOriginalCueText.isNotBlank()
+            if (!hasRecentCue && subtitleTextView.visibility != View.GONE) {
                 subtitleTextView.text = ""
                 subtitleTextView.visibility = View.GONE
             }
