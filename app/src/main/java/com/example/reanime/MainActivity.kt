@@ -565,6 +565,24 @@ class MainActivity : AppCompatActivity() {
         ).replace(Regex("""[ \t]+"""), " ").trim()
     }
 
+    private fun isNoiseCaptionLine(text: String): Boolean {
+        val lower = text.lowercase().trim()
+        if (lower.length < 2 || lower.length > 220) return true
+        val blocked = listOf(
+            "preparing subtitles",
+            "parsing...",
+            "hd-1",
+            "hd-2",
+            "episode ",
+            "cdromance",
+            "undine it was",
+            "watch free",
+            "subtitles",
+            "captions"
+        )
+        return blocked.any { lower.contains(it) }
+    }
+
     private fun normalizeHonorificsInKorean(text: String): String {
         if (text.isBlank()) return text
         var out = text
@@ -1447,17 +1465,45 @@ class MainActivity : AppCompatActivity() {
     private fun applySubtitlePositionInVideo(landscapeOrFullscreen: Boolean) {
         if (!::subtitleTextView.isInitialized || !::rootLayout.isInitialized) return
         val params = subtitleTextView.layoutParams as FrameLayout.LayoutParams
+        val rootW = rootLayout.width.coerceAtLeast(resources.displayMetrics.widthPixels)
         val rootH = rootLayout.height.coerceAtLeast(resources.displayMetrics.heightPixels)
 
-        val bottomOffset = currentVerticalMarginPx(landscapeOrFullscreen)
-            .coerceIn(dp(8), (rootH * 0.45f).roundToInt().coerceAtLeast(dp(48)))
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val hasValidVideoRect = !landscapeOrFullscreen &&
+            customView == null &&
+            videoRectBottomPx > videoRectTopPx + dp(80) &&
+            videoRectBottomPx <= rootH + dp(24) &&
+            (nowElapsed - lastVideoRectUpdateMs) <= 4000L
+
+        val userOffset = currentVerticalMarginPx(landscapeOrFullscreen)
+            .coerceIn(dp(6), dp(220))
 
         videoRectVisible = true
         params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         params.topMargin = 0
-        params.bottomMargin = bottomOffset
-        params.leftMargin = dp(12)
-        params.rightMargin = dp(12)
+
+        if (landscapeOrFullscreen || customView != null) {
+            params.bottomMargin = userOffset.coerceAtMost((rootH * 0.4f).roundToInt())
+            params.leftMargin = dp(14)
+            params.rightMargin = dp(14)
+        } else if (hasValidVideoRect) {
+            val clampedVideoBottom = videoRectBottomPx.coerceIn(dp(120).toFloat(), rootH.toFloat())
+            val insideVideoBottomOffset = dp(28) + userOffset
+            val targetBottomMargin = ((rootH - clampedVideoBottom) + insideVideoBottomOffset)
+                .roundToInt()
+                .coerceIn(dp(48), (rootH - dp(80)).coerceAtLeast(dp(64)))
+            params.bottomMargin = targetBottomMargin
+            params.leftMargin = dp(12)
+            params.rightMargin = dp(12)
+        } else {
+            val estimatedVideoBottom = (rootW * 9f / 16f).coerceIn(dp(190).toFloat(), (rootH * 0.36f))
+            val fallbackBottomMargin = ((rootH - estimatedVideoBottom) + dp(28) + userOffset)
+                .roundToInt()
+                .coerceIn(dp(56), (rootH - dp(80)).coerceAtLeast(dp(72)))
+            params.bottomMargin = fallbackBottomMargin
+            params.leftMargin = dp(12)
+            params.rightMargin = dp(12)
+        }
         subtitleTextView.layoutParams = params
     }
 
@@ -1506,10 +1552,7 @@ class MainActivity : AppCompatActivity() {
             .replace(Regex("""<[^>]+>"""), "")
             .replace(Regex("""\s+"""), " ")
             .trim()
-        if (cleaned.length < 2 || cleaned.length > 260) return
-        if (cleaned.contains("preparing subtitles", ignoreCase = true) ||
-            cleaned.contains("parsing...", ignoreCase = true)
-        ) return
+        if (isNoiseCaptionLine(cleaned)) return
 
         val effectiveStart = if (timeMs >= 0L) {
             timeMs
@@ -1561,7 +1604,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onLiveOriginalSubtitle(rawText: String) {
             val trimmed = stripArabicScript(rawText).trim()
-            if (trimmed.isNotEmpty()) {
+            if (!isNoiseCaptionLine(trimmed)) {
                 liveOriginalCueText = trimmed
                 lastLiveCueEventElapsedMs = SystemClock.elapsedRealtime()
                 recordLiveDomCaptionIfNeeded(trimmed, iframeVideoTimeMs)
@@ -2025,10 +2068,10 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (!cueText && doc) {
-                        const domCap = doc.querySelector('.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle, [class*="subtitle" i], [class*="caption" i]');
+                        const domCap = doc.querySelector('.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle');
                         if (domCap && domCap.innerText) {
                             const cand = domCap.innerText.trim();
-                            if (cand.length >= 2 && cand.length <= 240 && !/preparing subtitles|parsing\.\.\./i.test(cand)) {
+                            if (cand.length >= 2 && cand.length <= 220 && !/preparing subtitles|parsing\.\.\.|hd-[12]|episode\s+\d+/i.test(cand)) {
                                 cueText = cand;
                             }
                         }
@@ -2275,7 +2318,7 @@ class MainActivity : AppCompatActivity() {
                 .replace("&nbsp;", " ")
                 .trim()
             val end = nextStart.coerceAtMost(start + 15_000L)
-            if (clean.isNotEmpty() && end > start) {
+            if (clean.isNotEmpty() && !isNoiseCaptionLine(clean) && end > start) {
                 result.add(SubtitleCue(start, end, clean))
             }
         }
@@ -2307,7 +2350,7 @@ class MainActivity : AppCompatActivity() {
                 .replace(Regex("""<[^>]+>"""), "")
                 .trim()
             val text = stripArabicScript(rawCueText)
-            if (text.isNotEmpty() && end > start) {
+            if (text.isNotEmpty() && !isNoiseCaptionLine(text) && end > start) {
                 result.add(SubtitleCue(start, end, text))
             }
         }
@@ -2337,7 +2380,7 @@ class MainActivity : AppCompatActivity() {
                 .replace("\\n", "\n")
                 .trim()
             val cleanText = stripArabicScript(cleanedAss)
-            if (cleanText.isNotEmpty() && end > start) {
+            if (cleanText.isNotEmpty() && !isNoiseCaptionLine(cleanText) && end > start) {
                 result.add(SubtitleCue(start, end, cleanText))
             }
         }
@@ -2803,21 +2846,20 @@ class MainActivity : AppCompatActivity() {
                     if (extractedCues.isNotEmpty()) return@repeat
                 }
 
-                if (extractedCues.isEmpty()) {
-                    val domFallbackCues = withTimeoutOrNull(750L) {
-                        extractCuesFromDomCaptions()
-                    }.orEmpty()
-                    if (isValidSubtitleList(domFallbackCues)) {
-                        extractedCues = domFallbackCues
-                        detectedLangLabel = "영어"
-                    }
+                val domFallbackCues = withTimeoutOrNull(750L) {
+                    extractCuesFromDomCaptions()
+                }.orEmpty().filter { !isNoiseCaptionLine(it.text) }
+
+                if (extractedCues.size <= 1 && domFallbackCues.size > extractedCues.size) {
+                    extractedCues = domFallbackCues
+                    detectedLangLabel = "영어"
                 }
 
-                if (extractedCues.isEmpty()) {
+                if (extractedCues.size <= 1) {
                     withContext(Dispatchers.Main) {
                         setTranslationProgress(0)
-                        statusTextView.text = "추출 가능한 본편 자막 트랙 없음"
-                        toast("자막 트랙·블롭·화면 자막을 찾지 못했습니다. 자막이 뜬 상태로 재생 후 다시 눌러주세요.")
+                        statusTextView.text = "번역할 자막 트랙 없음 (영상 내장/블롭 트랙 미검출)"
+                        toast("이 영상은 별도 자막 트랙이 없거나 영상에 자막이 직접 합쳐진 형태입니다. 자막 파일을 불러오거나 애니시아 자막을 사용해 주세요.")
                     }
                     return@launch
                 }
@@ -2975,11 +3017,11 @@ class MainActivity : AppCompatActivity() {
                         function harvest(doc) {
                             if (!doc) return;
                             const nodes = Array.from(doc.querySelectorAll(
-                                '.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle, [class*="subtitle" i], [class*="caption" i]'
+                                '.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle'
                             ));
                             for (const el of nodes) {
                                 const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-                                if (txt.length >= 2 && txt.length <= 240 && !/preparing subtitles|parsing\.\.\./i.test(txt)) {
+                                if (txt.length >= 2 && txt.length <= 220 && !/preparing subtitles|parsing\.\.\.|hd-[12]|episode\s+\d+/i.test(txt)) {
                                     if (!found.includes(txt)) found.push(txt);
                                 }
                             }
@@ -2993,7 +3035,7 @@ class MainActivity : AppCompatActivity() {
                 """.trimIndent()
                 webView.evaluateJavascript(js) { raw ->
                     val merged = mutableListOf<SubtitleCue>()
-                    merged.addAll(observedDomCaptions)
+                    merged.addAll(observedDomCaptions.filter { !isNoiseCaptionLine(it.text) })
                     try {
                         val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\")
                         if (!cleaned.isNullOrBlank()) {
@@ -3001,7 +3043,7 @@ class MainActivity : AppCompatActivity() {
                             var cursorMs = (merged.lastOrNull()?.endMs ?: iframeVideoTimeMs.coerceAtLeast(0L))
                             for (i in 0 until arr.length()) {
                                 val line = stripArabicScript(arr.optString(i)).trim()
-                                if (line.isNotEmpty() && merged.none { it.text.equals(line, ignoreCase = true) }) {
+                                if (line.isNotEmpty() && !isNoiseCaptionLine(line) && merged.none { it.text.equals(line, ignoreCase = true) }) {
                                     merged.add(SubtitleCue(cursorMs, cursorMs + 2800L, line, line))
                                     cursorMs += 2800L
                                 }
@@ -3337,7 +3379,9 @@ class MainActivity : AppCompatActivity() {
             subtitleTextView.bringToFront()
         } else {
             val nowElapsed = SystemClock.elapsedRealtime()
-            val hasRecentCue = (nowElapsed - lastLiveCueEventElapsedMs) <= 350L && liveOriginalCueText.isNotBlank()
+            val hasRecentCue = (nowElapsed - lastLiveCueEventElapsedMs) <= 350L &&
+                liveOriginalCueText.isNotBlank() &&
+                !isNoiseCaptionLine(liveOriginalCueText)
             if (!hasRecentCue && subtitleTextView.visibility != View.GONE) {
                 subtitleTextView.text = ""
                 subtitleTextView.visibility = View.GONE
