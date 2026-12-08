@@ -1,4 +1,4 @@
-package com.reanime.app
+package com.example.reanime
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
@@ -9,7 +9,6 @@ import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -18,10 +17,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.InputType
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
 import android.util.Base64
 import android.util.Log
 import android.view.Gravity
@@ -44,7 +39,6 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -55,9 +49,6 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.webkit.ScriptHandler
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -67,23 +58,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.Locale
-import java.util.regex.Pattern
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
-import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
@@ -153,7 +137,6 @@ class MainActivity : AppCompatActivity() {
     private var isFullscreenMode = false
     private var isMenuExpanded = false
     private var activeTabIndex = 0
-    private var docStartScriptHandler: ScriptHandler? = null
 
     // Subtitle & Playback State
     private var subtitleCues: MutableList<SubtitleCue> = mutableListOf()
@@ -407,11 +390,7 @@ class MainActivity : AppCompatActivity() {
 
         btnLoadAss.setOnClickListener {
             bumpOverlayActivity()
-            filePickerLauncher.launch(
-                arrayOf(
-                    "*/*"
-                )
-            )
+            filePickerLauncher.launch(arrayOf("*/*"))
         }
 
         btnAnissiaSub.setOnClickListener {
@@ -424,7 +403,6 @@ class MainActivity : AppCompatActivity() {
             showRecentSubtitlesDialog()
         }
 
-        // 자막 끄기 버튼은 기존 로드된 자막/번역 상태를 지우지 않고 자막 표시만 끔
         btnClearSub.setOnClickListener {
             bumpOverlayActivity()
             turnOffSubtitleDisplayOnly()
@@ -512,14 +490,6 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(NativeBridge(), "NativeBridge")
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            docStartScriptHandler = WebViewCompat.addDocumentStartJavaScript(
-                webView,
-                buildInjectedPageScript(),
-                setOf("*")
-            )
-        }
-
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView?,
@@ -571,6 +541,7 @@ class MainActivity : AppCompatActivity() {
                 if (!url.isNullOrBlank()) {
                     lastPageUrl = url
                 }
+                view?.evaluateJavascript(buildInjectedPageScript(), null)
                 updateStatusBanner("페이지 로딩 중...")
             }
 
@@ -583,9 +554,7 @@ class MainActivity : AppCompatActivity() {
                 if (title.isNotBlank()) {
                     lastPageTitle = title
                 }
-                if (docStartScriptHandler == null) {
-                    view?.evaluateJavascript(buildInjectedPageScript(), null)
-                }
+                view?.evaluateJavascript(buildInjectedPageScript(), null)
                 view?.evaluateJavascript(buildHookMediaAndSearchScript(), null)
                 updateStatusBanner("준비 완료")
             }
@@ -605,7 +574,6 @@ class MainActivity : AppCompatActivity() {
                 isUserGesture: Boolean,
                 resultMsg: android.os.Message?
             ): Boolean {
-                // 팝업 창 차단 (원치 않는 외부 광고 탭 차단)
                 return false
             }
 
@@ -1096,9 +1064,10 @@ class MainActivity : AppCompatActivity() {
                     content = rawText,
                     detectedAtMs = System.currentTimeMillis()
                 )
-                capturedSubtitles.removeAll { it.content.hashCode() == rawText.hashCode() }
+                val targetHash = rawText.hashCode()
+                capturedSubtitles.removeAll { item -> item.content.hashCode() == targetHash }
                 capturedSubtitles.add(0, entry)
-                if (capturedSubtitles.size > 20) {
+                while (capturedSubtitles.size > 20) {
                     capturedSubtitles.removeAt(capturedSubtitles.lastIndex)
                 }
                 refreshStatusLabels()
@@ -1140,7 +1109,6 @@ class MainActivity : AppCompatActivity() {
 
     private suspend fun resolveKoreanAnimeTitleToEnglish(koreanQuery: String): String? {
         return withContext(Dispatchers.IO) {
-            // 1차: AniList GraphQL (애니메이션 한글->영문 제목 매칭에 유리)
             try {
                 val gql = JSONObject().apply {
                     put(
@@ -1181,7 +1149,6 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
 
-            // 2차: 무료 번역 엔드포인트 (ko -> en)
             try {
                 val encoded = URLEncoder.encode(koreanQuery, "UTF-8")
                 val url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ko&tl=en&dt=t&q=$encoded"
@@ -1212,7 +1179,6 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
 
-            // 3차: Gemini API 키가 설정된 경우 fallback
             val apiKey = getGeminiApiKey()
             if (!apiKey.isNullOrBlank()) {
                 val prompt = "Translate this Korean anime title into its official English or Romaji title. Return ONLY the title without quotes or extra text: $koreanQuery"
@@ -1487,7 +1453,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun parseAssTimeMs(timeStr: String): Long? {
-        // H:MM:SS.cc or HH:MM:SS.cc
         val m = Regex("""(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})""").find(timeStr.trim()) ?: return null
         val h = m.groupValues[1].toLongOrNull() ?: return null
         val minVal = m.groupValues[2].toLongOrNull() ?: return null
@@ -2388,7 +2353,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveSubtitleToRecent(name: String, rawContent: String, isTranslated: Boolean) {
         val list = getRecentSubtitles().toMutableList()
-        list.removeAll { it.name == name }
+        list.removeAll { item -> item.name == name }
         list.add(
             0,
             RecentSubtitleEntry(
@@ -2494,7 +2459,6 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(hideOverlayRunnable)
         cancelOngoingTranslation(restoreSnapshot = false)
         dismissAnissiaDialog()
-        docStartScriptHandler?.remove()
         webView.stopLoading()
         webView.destroy()
         super.onDestroy()
