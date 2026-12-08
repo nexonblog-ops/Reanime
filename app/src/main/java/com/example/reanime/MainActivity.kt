@@ -97,7 +97,8 @@ private data class SavedSubtitleEntry(
     val label: String,
     val savedAtMs: Long,
     val cues: List<SubtitleCue>,
-    val syncSec: Double = 0.0
+    val syncSec: Double = 0.0,
+    val pageKey: String = ""
 )
 
 class MainActivity : AppCompatActivity() {
@@ -133,8 +134,8 @@ class MainActivity : AppCompatActivity() {
 
     private var syncOffsetSec: Double = 0.0
     private var fontSizeSp: Float = 16f
-    private var portraitMarginPx: Int = 220
-    private var landscapeMarginPx: Int = 48
+    private var portraitMarginPx: Int = 18
+    private var landscapeMarginPx: Int = 36
     private var autoCloseSeconds: Int = 3
     private var autoCloseEnabled: Boolean = true
 
@@ -161,6 +162,7 @@ class MainActivity : AppCompatActivity() {
     private val observedDomCaptions = CopyOnWriteArrayList<SubtitleCue>()
     private var currentTitle: String = ""
     private var lastTrackedTitleKey: String = ""
+    private var currentPageKey: String = ""
     private var currentEpisodeNum: Int = 1
     private var translateJob: Job? = null
     private var isBusyWork: Boolean = false
@@ -363,6 +365,12 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(tickRunnable)
         mainHandler.removeCallbacks(autoCloseRunnable)
         translateJob?.cancel()
+        if (::webView.isInitialized) {
+            try {
+                webView.destroy()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -375,11 +383,24 @@ class MainActivity : AppCompatActivity() {
     private fun currentVerticalMarginPx(landscapeOrFullscreen: Boolean): Int =
         if (landscapeOrFullscreen) landscapeMarginPx else portraitMarginPx
 
+    private fun normalizePageKey(url: String?): String {
+        if (url.isNullOrBlank()) return ""
+        return try {
+            val uri = Uri.parse(url)
+            val host = uri.host?.lowercase().orEmpty()
+            val path = uri.path.orEmpty().trimEnd('/').lowercase()
+            val query = uri.query?.lowercase().orEmpty()
+            if (host.isEmpty() && path.isEmpty()) "" else "$host$path${if (query.isNotEmpty()) "?$query" else ""}"
+        } catch (_: Exception) {
+            url.trim().lowercase()
+        }
+    }
+
     private fun loadSavedSettings() {
         syncOffsetSec = prefs.getFloat("sync_sec", 0f).toDouble()
         fontSizeSp = prefs.getFloat("font_sp", 16f)
-        portraitMarginPx = prefs.getInt("pos_portrait_px_v3", defaultPortraitSubtitleOffsetPx())
-        landscapeMarginPx = prefs.getInt("pos_landscape_px_v3", dp(48))
+        portraitMarginPx = prefs.getInt("pos_portrait_px_v4", defaultPortraitSubtitleOffsetPx())
+        landscapeMarginPx = prefs.getInt("pos_landscape_px_v4", dp(36))
         autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
         autoCloseEnabled = prefs.getBoolean("auto_close_enabled", true)
     }
@@ -388,8 +409,8 @@ class MainActivity : AppCompatActivity() {
         prefs.edit()
             .putFloat("sync_sec", syncOffsetSec.toFloat())
             .putFloat("font_sp", fontSizeSp)
-            .putInt("pos_portrait_px_v3", portraitMarginPx)
-            .putInt("pos_landscape_px_v3", landscapeMarginPx)
+            .putInt("pos_portrait_px_v4", portraitMarginPx)
+            .putInt("pos_landscape_px_v4", landscapeMarginPx)
             .putInt("auto_close_sec", autoCloseSeconds)
             .putBoolean("auto_close_enabled", autoCloseEnabled)
             .apply()
@@ -424,7 +445,8 @@ class MainActivity : AppCompatActivity() {
                             label = obj.optString("label", "저장자막"),
                             savedAtMs = obj.optLong("ts", 0L),
                             cues = parsedCues,
-                            syncSec = obj.optDouble("sync", 0.0)
+                            syncSec = obj.optDouble("sync", 0.0),
+                            pageKey = obj.optString("pageKey", "")
                         )
                     )
                 }
@@ -466,6 +488,7 @@ class MainActivity : AppCompatActivity() {
                         put("ts", entry.savedAtMs)
                         put("cues", cuesArr)
                         put("sync", entry.syncSec)
+                        put("pageKey", entry.pageKey)
                     }
                 )
             }
@@ -482,6 +505,7 @@ class MainActivity : AppCompatActivity() {
             anissiaQueryInput.text?.toString()?.trim().orEmpty().ifBlank { "작품 미상" }
         }
         val epForSave = currentEpisodeNum.coerceAtLeast(1)
+        val pageKeyForSave = currentPageKey.ifBlank { normalizePageKey(webView.url) }
         val entryKey = "${titleForSave.lowercase()}__ep$epForSave"
 
         val currentList = loadSavedSubtitleEntries()
@@ -494,7 +518,8 @@ class MainActivity : AppCompatActivity() {
                 label = label,
                 savedAtMs = System.currentTimeMillis(),
                 cues = valid,
-                syncSec = syncOffsetSec
+                syncSec = syncOffsetSec,
+                pageKey = pageKeyForSave
             )
         )
         while (currentList.size > maxSavedSubtitles) {
@@ -616,6 +641,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearSubtitlesForNewAnime(newTitle: String) {
+        translateJob?.cancel()
+        isBusyWork = false
         cues = emptyList()
         originalToKoreanMap.clear()
         observedDomCaptions.clear()
@@ -637,10 +664,54 @@ class MainActivity : AppCompatActivity() {
         if (::progressBar.isInitialized) {
             setTranslationProgress(0)
         }
-        if (::anissiaQueryInput.isInitialized) {
+        if (::anissiaQueryInput.isInitialized && newTitle.isNotBlank()) {
             anissiaQueryInput.setText(cleanEnglishAnimeTitle(newTitle))
         }
         refreshStatusLabel()
+    }
+
+    private fun onWebNavigationChanged(url: String?) {
+        val nextKey = normalizePageKey(url)
+        val urlEp = extractEpisodeFromUrl(url)
+        if (urlEp != null && urlEp > 0) {
+            currentEpisodeNum = urlEp
+            if (::anissiaEpInput.isInitialized) {
+                anissiaEpInput.setText(currentEpisodeNum.toString())
+            }
+        }
+        val guessedTitle = guessTitleFromUrl(url)
+        if (!guessedTitle.isNullOrBlank()) {
+            currentTitle = guessedTitle
+            lastTrackedTitleKey = guessedTitle.lowercase()
+            if (::anissiaQueryInput.isInitialized) {
+                anissiaQueryInput.setText(cleanEnglishAnimeTitle(guessedTitle))
+            }
+        }
+
+        if (nextKey != currentPageKey) {
+            currentPageKey = nextKey
+            clearSubtitlesForNewAnime(guessedTitle.orEmpty())
+
+            val matched = if (nextKey.isNotBlank()) {
+                loadSavedSubtitleEntries().asReversed().firstOrNull { entry ->
+                    entry.pageKey.isNotBlank() && entry.pageKey == nextKey
+                }
+            } else {
+                null
+            }
+            if (matched != null) {
+                currentTitle = matched.title
+                currentEpisodeNum = matched.episode
+                syncOffsetSec = matched.syncSec
+                saveSettings()
+                activateKoreanSubtitleOverlay(
+                    loadedCues = matched.cues,
+                    labelPrefix = "저장자막: ${matched.title} ${matched.episode}화",
+                    hideEmbeddedAfterApply = true,
+                    recordInHistory = false
+                )
+            }
+        }
     }
 
     private fun syncSearchBoxWithCurrentAnime(forceReplace: Boolean) {
@@ -701,13 +772,19 @@ class MainActivity : AppCompatActivity() {
             .replace(Regex("""\*[^*\n]+\*"""), "")
             .replace(Regex("""https?://\S+|\b[a-z0-9.-]+\.(?:ai|com|net|org|tv|gg|to|cc|me)\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""[ \t]+"""), " ")
+            .replace(Regex("""\n[ \t]+"""), "\n")
+            .replace(Regex("""[ \t]+\n"""), "\n")
             .trim()
 
+        if (cleaned.isEmpty()) return ""
         val hasHangul = cleaned.any { ch ->
             ch.code in 0xAC00..0xD7A3 || ch.code in 0x3131..0x318E
         }
-        return if (hasHangul) cleaned else ""
+        return if (hasHangul) cleaned else cleaned
     }
+
+    private fun containsKoreanText(text: String): Boolean =
+        text.any { it.code in 0xAC00..0xD7A3 || it.code in 0x3131..0x318E }
 
     private fun isUnrelatedOrPromoLine(text: String, currentAnimeTitle: String): Boolean {
         val titleLower = currentAnimeTitle.lowercase()
@@ -1004,7 +1081,7 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         ).apply {
-            bottomMargin = dp(80)
+            bottomMargin = dp(48)
             leftMargin = dp(10)
             rightMargin = dp(10)
         }
@@ -1244,7 +1321,7 @@ class MainActivity : AppCompatActivity() {
         }
         posLine.addView(resettableWeightLabel("영상 내 자막 위치(초기화)") {
             if (isFullscreenMode) {
-                landscapeMarginPx = dp(48)
+                landscapeMarginPx = dp(36)
             } else {
                 portraitMarginPx = defaultPortraitSubtitleOffsetPx()
             }
@@ -1255,9 +1332,9 @@ class MainActivity : AppCompatActivity() {
         })
         posLine.addView(weightedMiniBtn("위치(▲)") {
             if (isFullscreenMode) {
-                landscapeMarginPx = (landscapeMarginPx + 12).coerceAtMost(320)
+                landscapeMarginPx = (landscapeMarginPx + 10).coerceAtMost(320)
             } else {
-                portraitMarginPx = (portraitMarginPx + 12).coerceAtMost(260)
+                portraitMarginPx = (portraitMarginPx + 10).coerceAtMost(260)
             }
             applySubtitlePositionInVideo(isFullscreenMode)
             saveSettings()
@@ -1265,9 +1342,9 @@ class MainActivity : AppCompatActivity() {
         })
         posLine.addView(weightedMiniBtn("위치(▼)") {
             if (isFullscreenMode) {
-                landscapeMarginPx = (landscapeMarginPx - 12).coerceAtLeast(6)
+                landscapeMarginPx = (landscapeMarginPx - 10).coerceAtLeast(4)
             } else {
-                portraitMarginPx = (portraitMarginPx - 12).coerceAtLeast(6)
+                portraitMarginPx = (portraitMarginPx - 10).coerceAtLeast(4)
             }
             applySubtitlePositionInVideo(isFullscreenMode)
             saveSettings()
@@ -1476,7 +1553,7 @@ class MainActivity : AppCompatActivity() {
             (nowElapsed - lastVideoRectUpdateMs) <= 4000L
 
         val userOffset = currentVerticalMarginPx(landscapeOrFullscreen)
-            .coerceIn(dp(6), dp(220))
+            .coerceIn(dp(4), dp(220))
 
         videoRectVisible = true
         params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
@@ -1488,18 +1565,18 @@ class MainActivity : AppCompatActivity() {
             params.rightMargin = dp(14)
         } else if (hasValidVideoRect) {
             val clampedVideoBottom = videoRectBottomPx.coerceIn(dp(120).toFloat(), rootH.toFloat())
-            val insideVideoBottomOffset = dp(28) + userOffset
+            val insideVideoBottomOffset = dp(10) + userOffset
             val targetBottomMargin = ((rootH - clampedVideoBottom) + insideVideoBottomOffset)
                 .roundToInt()
-                .coerceIn(dp(48), (rootH - dp(80)).coerceAtLeast(dp(64)))
+                .coerceIn(dp(12), (rootH - dp(80)).coerceAtLeast(dp(24)))
             params.bottomMargin = targetBottomMargin
             params.leftMargin = dp(12)
             params.rightMargin = dp(12)
         } else {
             val estimatedVideoBottom = (rootW * 9f / 16f).coerceIn(dp(190).toFloat(), (rootH * 0.36f))
-            val fallbackBottomMargin = ((rootH - estimatedVideoBottom) + dp(28) + userOffset)
+            val fallbackBottomMargin = ((rootH - estimatedVideoBottom) + dp(10) + userOffset)
                 .roundToInt()
-                .coerceIn(dp(56), (rootH - dp(80)).coerceAtLeast(dp(72)))
+                .coerceIn(dp(16), (rootH - dp(80)).coerceAtLeast(dp(24)))
             params.bottomMargin = fallbackBottomMargin
             params.leftMargin = dp(12)
             params.rightMargin = dp(12)
@@ -1772,21 +1849,19 @@ class MainActivity : AppCompatActivity() {
                 capturedVideoReferer = ""
                 lastConvertedKoreanInput = ""
                 lastAppliedEnglishQuery = ""
-                guessTitleFromUrl(url)?.let { guessed ->
-                    if (guessed.isNotBlank() && guessed != lastTrackedTitleKey) {
-                        lastTrackedTitleKey = guessed
-                        currentTitle = guessed
-                        if (cues.isEmpty()) {
-                            clearSubtitlesForNewAnime(guessed)
-                        } else if (::anissiaQueryInput.isInitialized) {
-                            anissiaQueryInput.setText(cleanEnglishAnimeTitle(guessed))
-                        }
-                    }
+                onWebNavigationChanged(url)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (!isReload) {
+                    onWebNavigationChanged(url)
                 }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                onWebNavigationChanged(url)
                 injectAllFramesHook(view)
                 extractAnimeMetaFromPage(view)
                 if (hideEmbeddedSubsEnabled) {
@@ -3069,11 +3144,23 @@ class MainActivity : AppCompatActivity() {
             try {
                 val arr = JSONArray(cleanedJson.substring(startArr, endArr + 1))
                 for (i in 0 until arr.length()) {
-                    val item = arr.optJSONObject(i) ?: continue
-                    val idx = item.optInt("id", -1)
-                    val text = item.optString("ko", "").trim()
-                    if (idx in 0 until expectedCount && text.isNotEmpty()) {
-                        map[idx] = text
+                    val item = arr.optJSONObject(i)
+                    if (item != null) {
+                        val rawId = item.opt("id")
+                        val idx = when (rawId) {
+                            is Number -> rawId.toInt()
+                            is String -> rawId.trim().toIntOrNull() ?: i
+                            else -> i
+                        }
+                        val text = item.optString("ko", item.optString("text", "")).trim()
+                        if (idx in 0 until expectedCount && text.isNotEmpty()) {
+                            map[idx] = text
+                        }
+                    } else {
+                        val strItem = arr.optString(i, "").trim()
+                        if (i in 0 until expectedCount && strItem.isNotEmpty()) {
+                            map[i] = strItem
+                        }
                     }
                 }
                 if (map.isNotEmpty()) return map
@@ -3091,6 +3178,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return map
+    }
+
+    private fun translateSingleLineWithGemini(
+        apiKey: String,
+        sourceLangLabel: String,
+        originalLine: String
+    ): String {
+        val cleanSrc = stripArabicScript(originalLine).replace("\n", " ").trim()
+        if (cleanSrc.isEmpty()) return ""
+        val prompt = """
+            다음 애니메이션 대사($sourceLangLabel)를 자연스러운 한국어 구어체 한 줄로만 번역하세요(설명/따옴표/아랍어 금지):
+            $cleanSrc
+        """.trimIndent()
+        val res = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
+        val candidate = res.text?.lines()?.firstOrNull()?.trim().orEmpty()
+        val sanitized = sanitizeSubtitleText(candidate)
+        return if (sanitized.isNotEmpty() && containsKoreanText(sanitized)) {
+            sanitized
+        } else {
+            sanitizeSubtitleText(cleanSrc)
+        }
     }
 
     private suspend fun translateCuesWithGeminiFast(
@@ -3148,35 +3256,44 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (!callRes.text.isNullOrBlank()) {
                             parsedMap = parseIndexedTranslations(callRes.text, chunk.size)
-                            if (parsedMap.size < (chunk.size * 0.75).toInt() && !quotaExhaustedInSession) {
+                            if (parsedMap.size < chunk.size && !quotaExhaustedInSession) {
                                 val retryRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
                                 if (retryRes.isQuotaExceeded) quotaExhaustedInSession = true
                                 if (!retryRes.text.isNullOrBlank()) {
                                     val retryMap = parseIndexedTranslations(retryRes.text, chunk.size)
-                                    if (retryMap.size > parsedMap.size) parsedMap = retryMap
+                                    val merged = parsedMap.toMutableMap()
+                                    retryMap.forEach { (k, v) -> if (merged[k].isNullOrBlank()) merged[k] = v }
+                                    parsedMap = merged
                                 }
                             }
                         }
                     }
 
                     chunk.forEachIndexed { localIdx, orig ->
+                        val cleanSrc = stripArabicScript(orig.text).trim()
                         val rawKo = parsedMap[localIdx]
-                        val cleanKo = if (!rawKo.isNullOrBlank()) {
+                        var cleanKo = if (!rawKo.isNullOrBlank()) {
                             sanitizeSubtitleText(rawKo)
                         } else {
                             ""
                         }
 
+                        if ((cleanKo.isEmpty() || !containsKoreanText(cleanKo)) && cleanSrc.isNotEmpty() && !quotaExhaustedInSession) {
+                            val singleKo = translateSingleLineWithGemini(apiKey, sourceLangLabel, cleanSrc)
+                            if (singleKo.isNotEmpty()) {
+                                cleanKo = singleKo
+                            }
+                        }
+
                         val finalText = when {
                             cleanKo.isNotEmpty() && !isUnrelatedOrPromoLine(cleanKo, currentTitle) -> cleanKo
                             quotaExhaustedInSession -> {
-                                val cleanSrc = stripArabicScript(orig.text)
                                 val freeKo = freeTranslateText(cleanSrc, fromLang = "en", toLang = "ko")
                                     ?.replace(Regex("""(?i)\bmy\s*memory\b.*$"""), "")
                                     ?.trim()
-                                sanitizeSubtitleText(freeKo.orEmpty())
+                                sanitizeSubtitleText(freeKo.orEmpty()).ifBlank { sanitizeSubtitleText(cleanSrc) }
                             }
-                            else -> sanitizeSubtitleText(stripArabicScript(orig.text))
+                            else -> sanitizeSubtitleText(cleanSrc)
                         }
 
                         translatedByIndex[baseIdx + localIdx] = orig.copy(
