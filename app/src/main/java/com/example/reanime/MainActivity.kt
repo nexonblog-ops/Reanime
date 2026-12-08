@@ -113,7 +113,7 @@ class MainActivity : AppCompatActivity() {
 
     private var syncOffsetSec: Double = 0.0
     private var fontSizeSp: Float = 16f
-    private var portraitMarginPx: Int = 560
+    private var portraitMarginPx: Int = 760
     private var landscapeMarginPx: Int = 96
     private var autoCloseSeconds: Int = 3
     private var autoCloseEnabled: Boolean = true
@@ -331,14 +331,19 @@ class MainActivity : AppCompatActivity() {
         return (value * density).roundToInt()
     }
 
+    private fun defaultPortraitSubtitleMarginPx(): Int {
+        val heightPx = resources.displayMetrics.heightPixels.coerceAtLeast(1200)
+        return (heightPx * 0.36f).roundToInt().coerceIn(580, 960)
+    }
+
     private fun currentVerticalMarginPx(landscapeOrFullscreen: Boolean): Int =
         if (landscapeOrFullscreen) landscapeMarginPx else portraitMarginPx
 
     private fun loadSavedSettings() {
         syncOffsetSec = prefs.getFloat("sync_sec", 0f).toDouble()
         fontSizeSp = prefs.getFloat("font_sp", 16f)
-        portraitMarginPx = prefs.getInt("pos_portrait_px", dp(195))
-        landscapeMarginPx = prefs.getInt("pos_landscape_px", dp(34))
+        portraitMarginPx = prefs.getInt("pos_portrait_px_v2", defaultPortraitSubtitleMarginPx())
+        landscapeMarginPx = prefs.getInt("pos_landscape_px_v2", dp(48))
         autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
         autoCloseEnabled = prefs.getBoolean("auto_close_enabled", true)
     }
@@ -347,8 +352,8 @@ class MainActivity : AppCompatActivity() {
         prefs.edit()
             .putFloat("sync_sec", syncOffsetSec.toFloat())
             .putFloat("font_sp", fontSizeSp)
-            .putInt("pos_portrait_px", portraitMarginPx)
-            .putInt("pos_landscape_px", landscapeMarginPx)
+            .putInt("pos_portrait_px_v2", portraitMarginPx)
+            .putInt("pos_landscape_px_v2", landscapeMarginPx)
             .putInt("auto_close_sec", autoCloseSeconds)
             .putBoolean("auto_close_enabled", autoCloseEnabled)
             .apply()
@@ -566,10 +571,9 @@ class MainActivity : AppCompatActivity() {
                 html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden; }
                 video { width:100%; height:100%; object-fit:contain; background:#000; }
                 video::cue {
-                    background: transparent;
+                    background: rgba(0,0,0,0.85);
                     color: #ffffff;
                     font-weight: bold;
-                    text-shadow: -2px -2px 4px #000, 2px -2px 4px #000, -2px 2px 4px #000, 2px 2px 4px #000;
                 }
             </style>
             <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -716,12 +720,12 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
-        // 검은 배경 박스/테두리 없이 깔끔한 외곽선 자막만 표시
+        // 영어 자막이 뜨는 하단 위치에 맞춰 배치하고 반투명 배경으로 아래 영어 자막을 가림
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.TRANSPARENT)
-            setShadowLayer(10f, 0f, 0f, Color.BLACK)
-            setPadding(dp(8), 0, dp(8), 0)
+            setBackgroundColor(Color.parseColor("#D9000000"))
+            setShadowLayer(8f, 0f, 0f, Color.BLACK)
+            setPadding(dp(12), dp(3), dp(12), dp(3))
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -734,8 +738,8 @@ class MainActivity : AppCompatActivity() {
             Gravity.TOP or Gravity.CENTER_HORIZONTAL
         ).apply {
             topMargin = portraitMarginPx
-            leftMargin = dp(12)
-            rightMargin = dp(12)
+            leftMargin = dp(10)
+            rightMargin = dp(10)
         }
         rootLayout.addView(subtitleTextView, subParams)
 
@@ -967,14 +971,14 @@ class MainActivity : AppCompatActivity() {
         }
         posLine.addView(resettableWeightLabel("자막 위치(초기화)") {
             if (isFullscreenMode) {
-                landscapeMarginPx = dp(34)
+                landscapeMarginPx = dp(48)
             } else {
-                portraitMarginPx = dp(195)
+                portraitMarginPx = defaultPortraitSubtitleMarginPx()
             }
             applySubtitleMarginForState(isFullscreenMode)
             saveSettings()
             refreshStatusLabel()
-            toast("자막 위치가 초기화되었습니다.")
+            toast("자막 위치가 영어 자막 위치로 초기화되었습니다.")
         })
         posLine.addView(weightedMiniBtn("위치(▲)") {
             if (isFullscreenMode) {
