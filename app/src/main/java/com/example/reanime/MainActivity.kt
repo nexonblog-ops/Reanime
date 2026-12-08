@@ -112,9 +112,9 @@ class MainActivity : AppCompatActivity() {
     private var isFullscreenMode: Boolean = false
 
     private var syncOffsetSec: Double = 0.0
-    private var fontSizeSp: Float = 15f
-    private var portraitMarginPx: Int = 825
-    private var landscapeMarginPx: Int = 105
+    private var fontSizeSp: Float = 16f
+    private var portraitMarginPx: Int = 560
+    private var landscapeMarginPx: Int = 96
     private var autoCloseSeconds: Int = 3
     private var autoCloseEnabled: Boolean = true
 
@@ -336,9 +336,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadSavedSettings() {
         syncOffsetSec = prefs.getFloat("sync_sec", 0f).toDouble()
-        fontSizeSp = prefs.getFloat("font_sp", 15f)
-        portraitMarginPx = prefs.getInt("pos_portrait_px", dp(275))
-        landscapeMarginPx = prefs.getInt("pos_landscape_px", dp(36))
+        fontSizeSp = prefs.getFloat("font_sp", 16f)
+        portraitMarginPx = prefs.getInt("pos_portrait_px", dp(195))
+        landscapeMarginPx = prefs.getInt("pos_landscape_px", dp(34))
         autoCloseSeconds = prefs.getInt("auto_close_sec", 3).coerceIn(3, 10)
         autoCloseEnabled = prefs.getBoolean("auto_close_enabled", true)
     }
@@ -451,12 +451,6 @@ class MainActivity : AppCompatActivity() {
         }
         return if (hasCjkOrHangul) cleaned else ""
     }
-
-    private fun normalizeCueKey(raw: String): String =
-        raw.lowercase()
-            .replace(Regex("""<[^>]+>"""), "")
-            .replace(Regex("""\{[^}]*\}"""), "")
-            .replace(Regex("""[^\p{L}\p{N}]"""), "")
 
     private fun isUnrelatedOrPromoLine(text: String, currentAnimeTitle: String): Boolean {
         val lower = text.lowercase()
@@ -572,9 +566,10 @@ class MainActivity : AppCompatActivity() {
                 html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden; }
                 video { width:100%; height:100%; object-fit:contain; background:#000; }
                 video::cue {
-                    background: rgba(0,0,0,0.72);
+                    background: transparent;
                     color: #ffffff;
                     font-weight: bold;
+                    text-shadow: -2px -2px 4px #000, 2px -2px 4px #000, -2px 2px 4px #000, 2px 2px 4px #000;
                 }
             </style>
             <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
@@ -653,7 +648,9 @@ class MainActivity : AppCompatActivity() {
                         if (v.textTracks) {
                             for (let i = 0; i < v.textTracks.length; i++) {
                                 const tr = v.textTracks[i];
-                                tr.mode = 'disabled';
+                                if (tr.label !== '한국어') {
+                                    tr.mode = 'disabled';
+                                }
                             }
                         }
                     });
@@ -672,12 +669,11 @@ class MainActivity : AppCompatActivity() {
                             .jw-captions, .jw-text-track-cue, .jw-text-track-container,
                             .vjs-text-track-display, .vjs-text-track-cue,
                             .plyr__captions, .plyr__caption,
-                            .art-subtitle, .art-video-player .art-subtitle {
+                            .art-subtitle, .art-video-player .art-subtitle,
+                            [class*="subtitle" i]:not([class*="reanime" i]),
+                            [class*="caption" i]:not([class*="reanime" i]) {
                                 display: none !important;
                                 opacity: 0 !important;
-                                color: transparent !important;
-                                background: transparent !important;
-                                text-shadow: none !important;
                                 visibility: hidden !important;
                                 pointer-events: none !important;
                             }
@@ -720,11 +716,12 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        // 검은 배경 박스/테두리 없이 깔끔한 외곽선 자막만 표시
         subtitleTextView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#B8000000"))
-            setShadowLayer(8f, 0f, 0f, Color.BLACK)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setBackgroundColor(Color.TRANSPARENT)
+            setShadowLayer(10f, 0f, 0f, Color.BLACK)
+            setPadding(dp(8), 0, dp(8), 0)
             gravity = Gravity.CENTER
             textSize = fontSizeSp
             typeface = Typeface.DEFAULT_BOLD
@@ -943,7 +940,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(6), 0, 0)
         }
         fontLine.addView(resettableWeightLabel("폰트 크기(초기화)") {
-            fontSizeSp = 15f
+            fontSizeSp = 16f
             subtitleTextView.textSize = fontSizeSp
             saveSettings()
             refreshStatusLabel()
@@ -970,14 +967,14 @@ class MainActivity : AppCompatActivity() {
         }
         posLine.addView(resettableWeightLabel("자막 위치(초기화)") {
             if (isFullscreenMode) {
-                landscapeMarginPx = dp(36)
+                landscapeMarginPx = dp(34)
             } else {
-                portraitMarginPx = dp(275)
+                portraitMarginPx = dp(195)
             }
             applySubtitleMarginForState(isFullscreenMode)
             saveSettings()
             refreshStatusLabel()
-            toast("자막 위치가 영어 자막 위치로 초기화되었습니다.")
+            toast("자막 위치가 초기화되었습니다.")
         })
         posLine.addView(weightedMiniBtn("위치(▲)") {
             if (isFullscreenMode) {
@@ -2544,9 +2541,11 @@ class MainActivity : AppCompatActivity() {
             var translatedText: String? = null
             if (!quotaExhaustedInSession) {
                 val prompt = """
-                    다음 애니메이션 자막($sourceLangLabel)을 자연스러운 한국어로 번역해 주세요.
+                    다음 애니메이션 자막($sourceLangLabel)을 실제 한국 애니메이션 더빙처럼 자연스러운 구어체 한국어로 번역해 주세요.
+                    - 딱딱한 직역, 불필요한 존댓말 남발(~합니다, ~셨죠)을 피하고 캐릭터 말투와 감정에 맞는 자연스러운 대화체로 옮기세요.
+                    - 짧은 감탄사나 추임새(어?, 야, 뭐야, 진짜?, 다행이다, 미안, 됐어 등)도 자연스럽게 살려 주세요.
                     - 일본어 인명은 반드시 '성 + 이름' 순서로 표기하세요.
-                    - 입력된 번호(1|...)와 줄 수(${chunk.size}줄)를 그대로 유지하고 한국어 대사만 출력하세요.
+                    - 입력된 번호(1|...)와 줄 수(${chunk.size}줄)를 정확히 유지하고 한국어 대사만 출력하세요.
                     $linesPayload
                 """.trimIndent()
 
