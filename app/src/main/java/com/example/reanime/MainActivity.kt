@@ -45,6 +45,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -1451,6 +1452,15 @@ class MainActivity : AppCompatActivity() {
         else -> -1
     }
 
+    private fun trackUrlScore(url: String): Int {
+        val lower = url.lowercase()
+        return when {
+            lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".smi") -> 50
+            lower.contains("subtitle") || lower.contains("caption") -> 25
+            else -> 0
+        }
+    }
+
     inner class PlayerBridge {
         @JavascriptInterface
         fun onVideoTime(ms: Long, durationMs: Long, paused: Boolean) {
@@ -1687,9 +1697,7 @@ class MainActivity : AppCompatActivity() {
                     lower.contains(".ass") ||
                     lower.contains(".smi") ||
                     lower.contains("subtitle") ||
-                    lower.contains("caption") ||
-                    lower.contains("/sub/") ||
-                    lower.contains("tracks")
+                    lower.contains("caption")
                 if (looksLikeSub && !lower.endsWith(".ts") && !lower.endsWith(".mp4")) {
                     val hint = detectTrackLanguageHint(lower)
                     if (isAllowedTargetTrackLang(hint)) {
@@ -1917,7 +1925,7 @@ class MainActivity : AppCompatActivity() {
                 window.__reanimeScanDoc = () => scanDoc(document);
                 if (!window.__reanimeHooked) {
                     window.__reanimeHooked = true;
-                    setInterval(() => scanDoc(document), 150);
+                    setInterval(() => scanDoc(document), 250);
                 }
                 scanDoc(document);
             })();
@@ -2564,15 +2572,18 @@ class MainActivity : AppCompatActivity() {
                 var extractedCues: List<SubtitleCue> = emptyList()
                 var detectedLangLabel = "자막"
 
-                repeat(3) { attempt ->
+                repeat(2) { attempt ->
                     if (attempt > 0) {
                         withContext(Dispatchers.Main) {
                             injectAllFramesHook(webView)
                         }
-                        delay(350L)
+                        delay(200L)
                     }
 
-                    val domTrackRaw = extractCuesFromVideoTextTracks()
+                    val domTrackRaw = withTimeoutOrNull(800L) {
+                        extractCuesFromVideoTextTracks()
+                    }.orEmpty()
+
                     if (domTrackRaw.isNotBlank()) {
                         val parsed = parseSrtOrVtt(domTrackRaw)
                         if (isValidSubtitleList(parsed)) {
@@ -2584,15 +2595,23 @@ class MainActivity : AppCompatActivity() {
                     val sortedTracks = capturedTracks.values
                         .filter { isAllowedTargetTrackLang(it.langHint) }
                         .sortedWith(
-                            compareByDescending<CapturedTrackInfo> { it.capturedAt / 3000L }
+                            compareByDescending<CapturedTrackInfo> { trackUrlScore(it.url) }
+                                .thenByDescending { it.capturedAt / 3000L }
                                 .thenByDescending { trackLangPriority(it.langHint) }
                                 .thenByDescending { it.capturedAt }
                         )
+                        .take(8)
 
                     for (track in sortedTracks) {
-                        var rawSubText = fetchTrackViaWebView(track.url)
+                        var rawSubText = withTimeoutOrNull(1200L) {
+                            fetchTrackViaWebView(track.url)
+                        }.orEmpty()
                         if (rawSubText.isBlank()) {
-                            rawSubText = fetchTrackViaHttp(track.url, track.referer)
+                            rawSubText = withTimeoutOrNull(2500L) {
+                                withContext(Dispatchers.IO) {
+                                    fetchTrackViaHttp(track.url, track.referer)
+                                }
+                            }.orEmpty()
                         }
                         if (rawSubText.isNotBlank()) {
                             val parsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
@@ -2626,6 +2645,7 @@ class MainActivity : AppCompatActivity() {
 
                 translateCuesWithGeminiKeepingTiming(apiKey, extractedCues, detectedLangLabel)
             } finally {
+                webTrackFetchCallback = null
                 withContext(Dispatchers.Main) {
                     isBusyWork = false
                     resetAutoCloseTimer()
@@ -2636,6 +2656,9 @@ class MainActivity : AppCompatActivity() {
 
     private suspend fun fetchTrackViaWebView(targetUrl: String): String =
         suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation {
+                webTrackFetchCallback = null
+            }
             mainHandler.post {
                 webTrackFetchCallback = { result ->
                     if (cont.isActive) cont.resume(result)
@@ -2644,9 +2667,11 @@ class MainActivity : AppCompatActivity() {
                 val js = """
                     (async function() {
                         const u = $safeUrl;
+                        const controller = new AbortController();
+                        const timer = setTimeout(() => controller.abort(), 900);
                         async function tryFetch(url) {
                             try {
-                                const r = await fetch(url, { credentials: 'include' });
+                                const r = await fetch(url, { credentials: 'include', signal: controller.signal });
                                 if (r.ok) return await r.text();
                             } catch (e) {}
                             return '';
@@ -2657,12 +2682,13 @@ class MainActivity : AppCompatActivity() {
                             for (const f of iframes) {
                                 try {
                                     if (f.contentWindow && f.contentWindow.fetch) {
-                                        const r = await f.contentWindow.fetch(u);
+                                        const r = await f.contentWindow.fetch(u, { signal: controller.signal });
                                         if (r.ok) { txt = await r.text(); break; }
                                     }
                                 } catch (e) {}
                             }
                         }
+                        clearTimeout(timer);
                         if (window.ReAnimeBridge) {
                             window.ReAnimeBridge.onWebTrackContentLoaded(txt || '');
                         }
@@ -2680,8 +2706,8 @@ class MainActivity : AppCompatActivity() {
             if (refererHeader.startsWith("http")) {
                 conn.setRequestProperty("Referer", refererHeader)
             }
-            conn.connectTimeout = 5000
-            conn.readTimeout = 7000
+            conn.connectTimeout = 1800
+            conn.readTimeout = 2200
             val text = if (conn.responseCode == 200) {
                 conn.inputStream.bufferedReader().readText()
             } else {
