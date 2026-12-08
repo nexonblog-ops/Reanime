@@ -35,11 +35,11 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -53,7 +53,6 @@ import androidx.webkit.WebViewFeature
 import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -141,7 +140,6 @@ class MainActivity : AppCompatActivity() {
         )
         private val ASS_TAG_REGEX = Regex("""\{[^}]*\}""")
         private val SRT_TAG_REGEX = Regex("""<[^>]+>""")
-        private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
     }
 
     data class SubtitleCue(
@@ -175,7 +173,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExecutor = Executors.newCachedThreadPool()
 
-    private lateinit var webView: WebView
+    private var webView: WebView? = null
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var tvNativeSubtitle: TextView
     private lateinit var tvStatusBanner: TextView
@@ -236,7 +234,7 @@ class MainActivity : AppCompatActivity() {
     private val subtitleTickRunnable = object : Runnable {
         override fun run() {
             if (isDestroyedActivity) return
-            updateSubtitleOverlay()
+            runCatching { updateSubtitleOverlay() }
             mainHandler.postDelayed(this, 80L)
         }
     }
@@ -295,89 +293,115 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        try {
+            prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
-        subtitleFontSp = prefs.getFloat(KEY_FONT_SP, if (isTablet) 26f else 20f)
-        subtitleBottomMarginDp = prefs.getInt(KEY_POS_DP, if (isTablet) 24 else 0)
-        activeSavedSubtitleId = prefs.getString(KEY_ACTIVE_SUB_ID, null)
+            val isTablet = resources.configuration.smallestScreenWidthDp >= 600
+            subtitleFontSp = prefs.getFloat(KEY_FONT_SP, if (isTablet) 26f else 20f)
+            subtitleBottomMarginDp = prefs.getInt(KEY_POS_DP, if (isTablet) 24 else 0)
+            activeSavedSubtitleId = prefs.getString(KEY_ACTIVE_SUB_ID, null)
 
-        setContentView(R.layout.activity_main)
-        bindViews()
-        applyInsets()
-        loadSavedSubtitlesFromPrefs()
-        setupListeners()
-        setupWebView()
-        selectTab(0)
-        applySubtitleAppearance()
-        refreshSubtitleStatusUi()
+            setContentView(R.layout.activity_main)
+            bindViews()
+            applyInsets()
+            loadSavedSubtitlesFromPrefs()
+            setupListeners()
+            setupWebView()
+            selectTab(0)
+            applySubtitleAppearance()
+            refreshSubtitleStatusUi()
 
-        if (activeSavedSubtitleId != null) {
-            loadSavedSubtitleById(activeSavedSubtitleId!!, showToast = false)
-        }
+            if (!activeSavedSubtitleId.isNullOrBlank()) {
+                runCatching { loadSavedSubtitleById(activeSavedSubtitleId!!, showToast = false) }
+            }
 
-        webView.loadUrl(START_URL)
-        mainHandler.post(subtitleTickRunnable)
+            webView?.loadUrl(START_URL)
+            mainHandler.post(subtitleTickRunnable)
 
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                when {
-                    isFullscreen && customView != null -> {
-                        webView.webChromeClient?.onHideCustomView()
-                    }
-                    isMenuOpen -> {
-                        setMenuOpen(false)
-                    }
-                    webView.canGoBack() -> {
-                        webView.goBack()
-                    }
-                    else -> {
-                        isEnabled = false
-                        onBackPressedDispatcher.onBackPressed()
+            onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    val wv = webView
+                    when {
+                        isFullscreen && customView != null -> {
+                            wv?.webChromeClient?.onHideCustomView()
+                        }
+                        isMenuOpen -> {
+                            setMenuOpen(false)
+                        }
+                        wv != null && wv.canGoBack() -> {
+                            wv.goBack()
+                        }
+                        else -> {
+                            isEnabled = false
+                            onBackPressedDispatcher.onBackPressed()
+                        }
                     }
                 }
-            }
-        })
+            })
+        } catch (t: Throwable) {
+            Log.e(TAG, "Fatal startup error", t)
+            showStartupErrorScreen(t)
+        }
+    }
+
+    private fun showStartupErrorScreen(t: Throwable) {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121216"))
+            setPadding(32, 64, 32, 64)
+        }
+        val tv = TextView(this).apply {
+            setTextColor(Color.parseColor("#FF6B6B"))
+            textSize = 13f
+            text = "앱 초기화 오류 (스크린샷으로 전달해주세요):\n\n${Log.getStackTraceString(t)}"
+        }
+        scroll.addView(tv)
+        setContentView(scroll)
+    }
+
+    private fun <T : View> requireView(id: Int, name: String): T {
+        return findViewById<T>(id)
+            ?: throw IllegalStateException("activity_main.xml에 필수 ID 누락: R.id.$name")
     }
 
     private fun bindViews() {
-        webView = findViewById(R.id.webView)
-        fullscreenContainer = findViewById(R.id.fullscreenContainer)
-        tvNativeSubtitle = findViewById(R.id.tvNativeSubtitle)
-        tvStatusBanner = findViewById(R.id.tvStatusBanner)
-        tvLoadedSubInfo = findViewById(R.id.tvLoadedSubInfo)
-        tvDetectedSubCount = findViewById(R.id.tvDetectedSubCount)
-        tvSyncOffset = findViewById(R.id.tvSyncOffset)
-        tvSubStyleInfo = findViewById(R.id.tvSubStyleInfo)
-        layoutTranslateProgress = findViewById(R.id.layoutTranslateProgress)
-        pbTranslateProgress = findViewById(R.id.pbTranslateProgress)
-        tvTranslatePercent = findViewById(R.id.tvTranslatePercent)
-        menuContainer = findViewById(R.id.menuContainer)
-        controlOverlay = findViewById(R.id.controlOverlay)
+        webView = requireView(R.id.webView, "webView")
+        fullscreenContainer = requireView(R.id.fullscreenContainer, "fullscreenContainer")
+        tvNativeSubtitle = requireView(R.id.tvNativeSubtitle, "tvNativeSubtitle")
+        tvStatusBanner = requireView(R.id.tvStatusBanner, "tvStatusBanner")
+        tvLoadedSubInfo = requireView(R.id.tvLoadedSubInfo, "tvLoadedSubInfo")
+        tvDetectedSubCount = requireView(R.id.tvDetectedSubCount, "tvDetectedSubCount")
+        tvSyncOffset = requireView(R.id.tvSyncOffset, "tvSyncOffset")
+        tvSubStyleInfo = requireView(R.id.tvSubStyleInfo, "tvSubStyleInfo")
+        layoutTranslateProgress = requireView(R.id.layoutTranslateProgress, "layoutTranslateProgress")
+        pbTranslateProgress = requireView(R.id.pbTranslateProgress, "pbTranslateProgress")
+        tvTranslatePercent = requireView(R.id.tvTranslatePercent, "tvTranslatePercent")
+        menuContainer = requireView(R.id.menuContainer, "menuContainer")
+        controlOverlay = requireView(R.id.controlOverlay, "controlOverlay")
 
-        btnToggleMenu = findViewById(R.id.btnToggleMenu)
-        btnRecentSubs = findViewById(R.id.btnRecentSubs)
-        btnRetryTranslate = findViewById(R.id.btnRetryTranslate)
-        btnClosePanel = findViewById(R.id.btnClosePanel)
-        btnClearSub = findViewById(R.id.btnClearSub)
-        btnAnissiaSub = findViewById(R.id.btnAnissiaSub)
-        btnApiKey = findViewById(R.id.btnApiKey)
-        btnReloadPage = findViewById(R.id.btnReloadPage)
-        btnLoadAss = findViewById(R.id.btnLoadAss)
-        btnAiTranslate = findViewById(R.id.btnAiTranslate)
+        btnToggleMenu = requireView(R.id.btnToggleMenu, "btnToggleMenu")
+        btnRecentSubs = requireView(R.id.btnRecentSubs, "btnRecentSubs")
+        btnRetryTranslate = requireView(R.id.btnRetryTranslate, "btnRetryTranslate")
+        btnClosePanel = requireView(R.id.btnClosePanel, "btnClosePanel")
+        btnClearSub = requireView(R.id.btnClearSub, "btnClearSub")
+        btnAnissiaSub = requireView(R.id.btnAnissiaSub, "btnAnissiaSub")
+        btnApiKey = requireView(R.id.btnApiKey, "btnApiKey")
+        btnReloadPage = requireView(R.id.btnReloadPage, "btnReloadPage")
+        btnLoadAss = requireView(R.id.btnLoadAss, "btnLoadAss")
+        btnAiTranslate = requireView(R.id.btnAiTranslate, "btnAiTranslate")
 
-        pageSubtitles = findViewById(R.id.pageSubtitles)
-        pageSyncAndStyle = findViewById(R.id.pageSyncAndStyle)
-        pageApiSettings = findViewById(R.id.pageApiSettings)
-        btnTabSub = findViewById(R.id.btnTabSub)
-        btnTabSync = findViewById(R.id.btnTabSync)
-        btnTabApi = findViewById(R.id.btnTabApi)
+        pageSubtitles = requireView(R.id.pageSubtitles, "pageSubtitles")
+        pageSyncAndStyle = requireView(R.id.pageSyncAndStyle, "pageSyncAndStyle")
+        pageApiSettings = requireView(R.id.pageApiSettings, "pageApiSettings")
+        btnTabSub = requireView(R.id.btnTabSub, "btnTabSub")
+        btnTabSync = requireView(R.id.btnTabSync, "btnTabSync")
+        btnTabApi = requireView(R.id.btnTabApi, "btnTabApi")
     }
 
     private fun applyInsets() {
-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { root, insets ->
+        val root = findViewById<View>(android.R.id.content) ?: return
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
             val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            root.updatePadding(
+            v.updatePadding(
                 left = sysBars.left,
                 top = if (isFullscreen) 0 else sysBars.top,
                 right = sysBars.right,
@@ -388,12 +412,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        btnToggleMenu.setOnClickListener {
-            setMenuOpen(!isMenuOpen)
-        }
-        btnClosePanel.setOnClickListener {
-            setMenuOpen(false)
-        }
+        btnToggleMenu.setOnClickListener { setMenuOpen(!isMenuOpen) }
+        btnClosePanel.setOnClickListener { setMenuOpen(false) }
         btnTabSub.setOnClickListener { selectTab(0) }
         btnTabSync.setOnClickListener { selectTab(1) }
         btnTabApi.setOnClickListener { selectTab(2) }
@@ -410,17 +430,9 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        btnRecentSubs.setOnClickListener {
-            showRecentSubtitlesDialog()
-        }
-
-        btnClearSub.setOnClickListener {
-            turnOffCurrentSubtitleOnly()
-        }
-
-        btnAnissiaSub.setOnClickListener {
-            showAnissiaSearchDialog()
-        }
+        btnRecentSubs.setOnClickListener { showRecentSubtitlesDialog() }
+        btnClearSub.setOnClickListener { turnOffCurrentSubtitleOnly() }
+        btnAnissiaSub.setOnClickListener { showAnissiaSearchDialog() }
 
         btnAiTranslate.setOnClickListener {
             if (isTranslating) {
@@ -435,19 +447,17 @@ class MainActivity : AppCompatActivity() {
             startGeminiTranslationFlow(forceRetry = true)
         }
 
-        btnApiKey.setOnClickListener {
-            showApiKeyDialog()
-        }
+        btnApiKey.setOnClickListener { showApiKeyDialog() }
 
         btnReloadPage.setOnClickListener {
-            webView.reload()
+            webView?.reload()
             setStatusBanner("페이지 새로고침 중...")
         }
 
-        findViewById<View>(R.id.btnSyncMinus01).setOnClickListener { adjustSync(-100L) }
-        findViewById<View>(R.id.btnSyncPlus01).setOnClickListener { adjustSync(100L) }
-        findViewById<View>(R.id.btnSyncMinus1).setOnClickListener { adjustSync(-1000L) }
-        findViewById<View>(R.id.btnSyncPlus1).setOnClickListener { adjustSync(1000L) }
+        requireView<View>(R.id.btnSyncMinus01, "btnSyncMinus01").setOnClickListener { adjustSync(-100L) }
+        requireView<View>(R.id.btnSyncPlus01, "btnSyncPlus01").setOnClickListener { adjustSync(100L) }
+        requireView<View>(R.id.btnSyncMinus1, "btnSyncMinus1").setOnClickListener { adjustSync(-1000L) }
+        requireView<View>(R.id.btnSyncPlus1, "btnSyncPlus1").setOnClickListener { adjustSync(1000L) }
 
         tvSyncOffset.setOnClickListener {
             syncOffsetMs = 0L
@@ -456,25 +466,25 @@ class MainActivity : AppCompatActivity() {
             toast("싱크 오프셋이 0.0s로 초기화되었습니다.")
         }
 
-        findViewById<View>(R.id.btnFontMinus).setOnClickListener {
+        requireView<View>(R.id.btnFontMinus, "btnFontMinus").setOnClickListener {
             subtitleFontSp = (subtitleFontSp - 2f).coerceIn(12f, 44f)
             prefs.edit().putFloat(KEY_FONT_SP, subtitleFontSp).apply()
             applySubtitleAppearance()
         }
 
-        findViewById<View>(R.id.btnFontPlus).setOnClickListener {
+        requireView<View>(R.id.btnFontPlus, "btnFontPlus").setOnClickListener {
             subtitleFontSp = (subtitleFontSp + 2f).coerceIn(12f, 44f)
             prefs.edit().putFloat(KEY_FONT_SP, subtitleFontSp).apply()
             applySubtitleAppearance()
         }
 
-        findViewById<View>(R.id.btnPosUp).setOnClickListener {
+        requireView<View>(R.id.btnPosUp, "btnPosUp").setOnClickListener {
             subtitleBottomMarginDp = (subtitleBottomMarginDp + 8).coerceIn(0, 240)
             prefs.edit().putInt(KEY_POS_DP, subtitleBottomMarginDp).apply()
             applySubtitleAppearance()
         }
 
-        findViewById<View>(R.id.btnPosDown).setOnClickListener {
+        requireView<View>(R.id.btnPosDown, "btnPosDown").setOnClickListener {
             subtitleBottomMarginDp = (subtitleBottomMarginDp - 8).coerceIn(0, 240)
             prefs.edit().putInt(KEY_POS_DP, subtitleBottomMarginDp).apply()
             applySubtitleAppearance()
@@ -521,11 +531,15 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun setupWebView() {
-        webView.setBackgroundColor(Color.BLACK)
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        val wv = webView ?: return
+        wv.setBackgroundColor(Color.BLACK)
 
-        webView.settings.apply {
+        runCatching {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        }
+
+        wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
@@ -542,24 +556,26 @@ class MainActivity : AppCompatActivity() {
                     "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         }
 
-        webView.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
+        wv.addJavascriptInterface(AndroidBridge(), "AndroidBridge")
 
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(
-                webView,
-                buildDocumentStartHookScript(),
-                setOf("*")
-            )
+        runCatching {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(
+                    wv,
+                    buildDocumentStartHookScript(),
+                    setOf("*")
+                )
+            }
         }
 
-        webView.setOnTouchListener { _, event ->
+        wv.setOnTouchListener { _, event ->
             if (event.action == MotionEvent.ACTION_DOWN) {
                 scheduleControlOverlayAutoHide()
             }
             false
         }
 
-        webView.webViewClient = object : WebViewClient() {
+        wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -615,10 +631,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView.webChromeClient = object : WebChromeClient() {
-            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                return true
-            }
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
 
             override fun onPermissionRequest(request: PermissionRequest?) {
                 request?.grant(request.resources)
@@ -633,6 +647,7 @@ class MainActivity : AppCompatActivity() {
                 this@MainActivity.filePathCallback = filePathCallback
                 return try {
                     val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT)
+                    @Suppress("DEPRECATION")
                     startActivityForResult(intent, 9001)
                     true
                 } catch (_: Exception) {
@@ -658,7 +673,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
                 fullscreenContainer.visibility = View.VISIBLE
-                webView.visibility = View.GONE
+                webView?.visibility = View.GONE
                 requestedOrientation = 6
                 setSystemBarsHidden(true)
                 applyInsets()
@@ -669,7 +684,7 @@ class MainActivity : AppCompatActivity() {
                 if (customView == null) return
                 fullscreenContainer.removeAllViews()
                 fullscreenContainer.visibility = View.GONE
-                webView.visibility = View.VISIBLE
+                webView?.visibility = View.VISIBLE
                 customViewCallback?.onCustomViewHidden()
                 customView = null
                 customViewCallback = null
@@ -771,10 +786,6 @@ class MainActivity : AppCompatActivity() {
             }, 250);
         })();
     """.trimIndent()
-
-    // =========================================================================
-    // 자막 파싱 / 변환 (.ass, .srt, .vtt, .smi, .zip)
-    // =========================================================================
 
     private fun handlePickedSubtitleUri(uri: Uri) {
         bgExecutor.execute {
@@ -1123,10 +1134,6 @@ class MainActivity : AppCompatActivity() {
         return sb.toString()
     }
 
-    // =========================================================================
-    // 자막 적용 / 끄기 / 10슬롯 FIFO 캐시
-    // =========================================================================
-
     private fun applyParsedSubtitle(
         parsed: ParsedSubtitle,
         sourceType: String,
@@ -1280,10 +1287,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // =========================================================================
-    // 오버레이 / 싱크 / 스타일 / 상태 표시
-    // =========================================================================
-
     private fun adjustSync(deltaMs: Long) {
         syncOffsetMs += deltaMs
         updateSyncLabel()
@@ -1362,10 +1365,6 @@ class MainActivity : AppCompatActivity() {
         tvStatusBanner.visibility = if (msg.isBlank()) View.GONE else View.VISIBLE
     }
 
-    // =========================================================================
-    // 애니시아 검색 및 제목 폴백 (AniList / Google Translate / Gemini)
-    // =========================================================================
-
     private fun showAnissiaSearchDialog() {
         val initialQuery = inferSearchQueryFromPage()
         val input = EditText(this).apply {
@@ -1388,11 +1387,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun inferSearchQueryFromPage(): String {
-        val raw = currentPageTitle
+        return currentPageTitle
             .replace("ReAnime", "", ignoreCase = true)
             .replace(Regex("""\b(ep\.?|episode|화|자막|무료|다시보기)\b.*""", RegexOption.IGNORE_CASE), "")
             .trim()
-        return raw
     }
 
     private fun searchAnissiaWithFallback(query: String) {
@@ -1602,10 +1600,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // =========================================================================
-    // Gemini AI 한국어 번역 (3.0 -> 3.1 -> Gemma 4 폴백 + 진행률)
-    // =========================================================================
-
     private fun startGeminiTranslationFlow(forceRetry: Boolean) {
         val apiKey = getSavedApiKey()
         if (apiKey.isBlank()) {
@@ -1785,10 +1779,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // =========================================================================
-    // API 키 다이얼로그 & 네트워크 헬퍼
-    // =========================================================================
-
     private fun getSavedApiKey(): String =
         prefs.getString(KEY_API_KEY, "").orEmpty().trim()
 
@@ -1847,7 +1837,6 @@ class MainActivity : AppCompatActivity() {
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 headers.forEach { (k, v) -> setRequestProperty(k, v) }
             }
-            FileOutputStream(File.createTempFile("req", null, cacheDir)).close()
             conn.outputStream.use { os ->
                 os.write(jsonBody.toByteArray(Charsets.UTF_8))
                 os.flush()
@@ -1872,13 +1861,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        webView.onResume()
-        webView.resumeTimers()
+        webView?.onResume()
+        webView?.resumeTimers()
     }
 
     override fun onPause() {
-        webView.onPause()
-        webView.pauseTimers()
+        webView?.onPause()
+        webView?.pauseTimers()
         super.onPause()
     }
 
@@ -1888,8 +1877,8 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(hideOverlayRunnable)
         bgExecutor.shutdownNow()
         runCatching {
-            webView.stopLoading()
-            webView.destroy()
+            webView?.stopLoading()
+            webView?.destroy()
         }
         super.onDestroy()
     }
