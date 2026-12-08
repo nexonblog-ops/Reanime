@@ -54,6 +54,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -81,7 +82,8 @@ private data class CapturedTrackInfo(
     val url: String,
     val langHint: String,
     val referer: String,
-    val capturedAt: Long
+    val capturedAt: Long,
+    val inlineContent: String? = null
 )
 
 private data class SavedSubtitleEntry(
@@ -134,6 +136,7 @@ class MainActivity : AppCompatActivity() {
 
     private var cues: List<SubtitleCue> = emptyList()
     private val originalToKoreanMap = ConcurrentHashMap<String, String>()
+    private val observedDomCaptions = CopyOnWriteArrayList<SubtitleCue>()
     private var currentTitle: String = ""
     private var lastTrackedTitleKey: String = ""
     private var currentEpisodeNum: Int = 1
@@ -564,6 +567,7 @@ class MainActivity : AppCompatActivity() {
     private fun clearSubtitlesForNewAnime(newTitle: String) {
         cues = emptyList()
         originalToKoreanMap.clear()
+        observedDomCaptions.clear()
         liveOriginalCueText = ""
         lastLiveCueEventElapsedMs = 0L
         hideEmbeddedSubsEnabled = false
@@ -1452,12 +1456,44 @@ class MainActivity : AppCompatActivity() {
         else -> -1
     }
 
-    private fun trackUrlScore(url: String): Int {
-        val lower = url.lowercase()
+    private fun trackUrlScore(track: CapturedTrackInfo): Int {
+        if (!track.inlineContent.isNullOrBlank()) return 120
+        val lower = track.url.lowercase()
         return when {
-            lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".smi") -> 50
-            lower.contains("subtitle") || lower.contains("caption") -> 25
+            lower.startsWith("blob:") -> 95
+            lower.contains(".vtt") || lower.contains(".srt") || lower.contains(".ass") || lower.contains(".smi") -> 75
+            lower.contains("subtitle") || lower.contains("caption") -> 40
             else -> 0
+        }
+    }
+
+    private fun recordLiveDomCaptionIfNeeded(rawText: String, timeMs: Long) {
+        val cleaned = rawText
+            .replace(Regex("""<[^>]+>"""), "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+        if (cleaned.length < 2 || cleaned.length > 260) return
+        if (cleaned.contains("preparing subtitles", ignoreCase = true) ||
+            cleaned.contains("parsing...", ignoreCase = true)
+        ) return
+
+        val effectiveStart = if (timeMs >= 0L) {
+            timeMs
+        } else {
+            val lastEnd = observedDomCaptions.lastOrNull()?.endMs ?: 0L
+            lastEnd
+        }
+        val last = observedDomCaptions.lastOrNull()
+        if (last != null && last.text.equals(cleaned, ignoreCase = true)) {
+            val updatedEnd = (effectiveStart + 2200L).coerceAtLeast(last.endMs)
+            observedDomCaptions[observedDomCaptions.lastIndex] = last.copy(endMs = updatedEnd)
+            return
+        }
+        val safeStart = if (last != null && effectiveStart < last.endMs) last.endMs else effectiveStart
+        val safeEnd = safeStart + 2600L
+        observedDomCaptions.add(SubtitleCue(safeStart, safeEnd, cleaned, cleaned))
+        if (observedDomCaptions.size > 1500) {
+            observedDomCaptions.removeAt(0)
         }
     }
 
@@ -1484,12 +1520,13 @@ class MainActivity : AppCompatActivity() {
             if (trimmed.isNotEmpty()) {
                 liveOriginalCueText = trimmed
                 lastLiveCueEventElapsedMs = SystemClock.elapsedRealtime()
+                recordLiveDomCaptionIfNeeded(trimmed, iframeVideoTimeMs)
             }
         }
 
         @JavascriptInterface
         fun onSubtitleTrackFound(url: String, langLabel: String) {
-            if (url.startsWith("http")) {
+            if (url.startsWith("http") || url.startsWith("blob:")) {
                 val hint = detectTrackLanguageHint("$langLabel $url")
                 if (isAllowedTargetTrackLang(hint)) {
                     capturedTracks[url] = CapturedTrackInfo(
@@ -1499,6 +1536,23 @@ class MainActivity : AppCompatActivity() {
                         capturedAt = System.currentTimeMillis()
                     )
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun onBlobSubtitleCaptured(blobUrl: String, content: String, langLabel: String) {
+            val trimmed = content.trim()
+            if (trimmed.length < 15) return
+            val key = if (blobUrl.isNotBlank()) blobUrl else "blob://inline_${System.currentTimeMillis()}"
+            val hint = detectTrackLanguageHint("$langLabel $blobUrl ${trimmed.take(200)}")
+            if (isAllowedTargetTrackLang(hint)) {
+                capturedTracks[key] = CapturedTrackInfo(
+                    url = key,
+                    langHint = hint,
+                    referer = "",
+                    capturedAt = System.currentTimeMillis(),
+                    inlineContent = trimmed
+                )
             }
         }
 
@@ -1626,6 +1680,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 capturedTracks.clear()
+                observedDomCaptions.clear()
                 capturedVideoStreamUrl = ""
                 capturedVideoReferer = ""
                 iframeVideoTimeMs = -1L
@@ -1820,6 +1875,33 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
+                function installBlobHook(win) {
+                    if (!win || win.__reanimeBlobHooked) return;
+                    win.__reanimeBlobHooked = true;
+                    const origCreate = win.URL && win.URL.createObjectURL;
+                    if (!origCreate) return;
+                    win.URL.createObjectURL = function(obj) {
+                        const blobUrl = origCreate.call(this, obj);
+                        try {
+                            if (obj && typeof obj.text === 'function' && obj.size > 20 && obj.size < 4000000) {
+                                const mime = (obj.type || '').toLowerCase();
+                                obj.text().then(txt => {
+                                    if (!txt || !window.ReAnimeBridge) return;
+                                    const sample = txt.slice(0, 1200);
+                                    const looksSub = mime.includes('vtt') || mime.includes('srt') || mime.includes('ass') ||
+                                        /WEBVTT|Dialogue:|-->|\d{2}:\d{2}:\d{2}[,.]\d{3}/i.test(sample);
+                                    if (looksSub) {
+                                        window.ReAnimeBridge.onBlobSubtitleCaptured(blobUrl, txt.slice(0, 120000), mime);
+                                    }
+                                }).catch(() => {});
+                            }
+                        } catch (e) {}
+                        return blobUrl;
+                    };
+                }
+
+                installBlobHook(window);
+
                 if (!window.__reanimePostMsgHooked) {
                     window.__reanimePostMsgHooked = true;
                     window.addEventListener('message', function(ev) {
@@ -1870,6 +1952,9 @@ class MainActivity : AppCompatActivity() {
                     if (activeVideo && activeVideo.textTracks) {
                         for (let i = 0; i < activeVideo.textTracks.length; i++) {
                             const tr = activeVideo.textTracks[i];
+                            if (tr.mode === 'disabled') {
+                                try { tr.mode = 'hidden'; } catch (e) {}
+                            }
                             if (tr.activeCues && tr.activeCues.length > 0) {
                                 const lines = [];
                                 for (let j = 0; j < tr.activeCues.length; j++) {
@@ -1883,9 +1968,12 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     if (!cueText && doc) {
-                        const domCap = doc.querySelector('.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle');
+                        const domCap = doc.querySelector('.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle, [class*="subtitle" i], [class*="caption" i]');
                         if (domCap && domCap.innerText) {
-                            cueText = domCap.innerText.trim();
+                            const cand = domCap.innerText.trim();
+                            if (cand.length >= 2 && cand.length <= 240 && !/preparing subtitles|parsing\.\.\./i.test(cand)) {
+                                cueText = cand;
+                            }
                         }
                     }
                     return cueText;
@@ -1893,6 +1981,7 @@ class MainActivity : AppCompatActivity() {
 
                 function scanDoc(doc) {
                     if (!doc) return;
+                    if (doc.defaultView) installBlobHook(doc.defaultView);
                     bindSearchHooks(doc);
                     const activeVideo = pickMainVideo(doc);
                     const clockDom = parseClockFromDom(doc);
@@ -1918,7 +2007,10 @@ class MainActivity : AppCompatActivity() {
                         }
                     });
                     doc.querySelectorAll('iframe').forEach(f => {
-                        try { scanDoc(f.contentDocument); } catch (e) {}
+                        try {
+                            if (f.contentWindow) installBlobHook(f.contentWindow);
+                            scanDoc(f.contentDocument);
+                        } catch (e) {}
                     });
                 }
 
@@ -2566,7 +2658,7 @@ class MainActivity : AppCompatActivity() {
         translateJob = ioScope.launch {
             try {
                 withContext(Dispatchers.Main) {
-                    statusTextView.text = "본편 자막 트랙 탐색 중..."
+                    statusTextView.text = "본편 자막 트랙/블롭/화면 탐색 중..."
                 }
 
                 var extractedCues: List<SubtitleCue> = emptyList()
@@ -2595,29 +2687,37 @@ class MainActivity : AppCompatActivity() {
                     val sortedTracks = capturedTracks.values
                         .filter { isAllowedTargetTrackLang(it.langHint) }
                         .sortedWith(
-                            compareByDescending<CapturedTrackInfo> { trackUrlScore(it.url) }
+                            compareByDescending<CapturedTrackInfo> { trackUrlScore(it) }
                                 .thenByDescending { it.capturedAt / 3000L }
                                 .thenByDescending { trackLangPriority(it.langHint) }
                                 .thenByDescending { it.capturedAt }
                         )
-                        .take(8)
+                        .take(10)
 
                     for (track in sortedTracks) {
-                        var rawSubText = withTimeoutOrNull(1200L) {
-                            fetchTrackViaWebView(track.url)
-                        }.orEmpty()
-                        if (rawSubText.isBlank()) {
-                            rawSubText = withTimeoutOrNull(2500L) {
-                                withContext(Dispatchers.IO) {
-                                    fetchTrackViaHttp(track.url, track.referer)
-                                }
+                        val rawSubText = if (!track.inlineContent.isNullOrBlank()) {
+                            track.inlineContent
+                        } else {
+                            val webText = withTimeoutOrNull(1200L) {
+                                fetchTrackViaWebView(track.url)
                             }.orEmpty()
+                            if (webText.isNotBlank()) {
+                                webText
+                            } else if (track.url.startsWith("http")) {
+                                withTimeoutOrNull(2500L) {
+                                    withContext(Dispatchers.IO) {
+                                        fetchTrackViaHttp(track.url, track.referer)
+                                    }
+                                }.orEmpty()
+                            } else {
+                                ""
+                            }
                         }
                         if (rawSubText.isNotBlank()) {
-                            val parsed = if (track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:")) {
-                                parseAss(rawSubText)
-                            } else {
-                                parseSrtOrVtt(rawSubText)
+                            val parsed = when {
+                                track.url.lowercase().endsWith(".ass") || rawSubText.contains("Dialogue:") -> parseAss(rawSubText)
+                                rawSubText.contains("<SYNC", ignoreCase = true) -> parseSmi(rawSubText)
+                                else -> parseSrtOrVtt(rawSubText)
                             }
                             if (isValidSubtitleList(parsed)) {
                                 extractedCues = parsed
@@ -2635,10 +2735,20 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (extractedCues.isEmpty()) {
+                    val domFallbackCues = withTimeoutOrNull(800L) {
+                        extractCuesFromDomCaptions()
+                    }.orEmpty()
+                    if (isValidSubtitleList(domFallbackCues)) {
+                        extractedCues = domFallbackCues
+                        detectedLangLabel = "화면자막"
+                    }
+                }
+
+                if (extractedCues.isEmpty()) {
                     withContext(Dispatchers.Main) {
                         setTranslationProgress(0)
                         statusTextView.text = "추출 가능한 본편 자막 트랙 없음"
-                        toast("본편 자막 트랙을 찾지 못했습니다. 영상 재생 후 다시 눌러주세요.")
+                        toast("자막 트랙·블롭·화면 자막을 찾지 못했습니다. 자막이 뜬 상태로 재생 후 다시 눌러주세요.")
                     }
                     return@launch
                 }
@@ -2776,6 +2886,54 @@ class MainActivity : AppCompatActivity() {
                         ?.replace("\\\\", "\\")
                         .orEmpty()
                     if (cont.isActive) cont.resume(cleaned)
+                }
+            }
+        }
+
+    private suspend fun extractCuesFromDomCaptions(): List<SubtitleCue> =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val js = """
+                    (function() {
+                        const found = [];
+                        function harvest(doc) {
+                            if (!doc) return;
+                            const nodes = Array.from(doc.querySelectorAll(
+                                '.jw-text-track-cue, .vjs-text-track-cue, .plyr__caption, .art-subtitle, [class*="subtitle" i], [class*="caption" i]'
+                            ));
+                            for (const el of nodes) {
+                                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                                if (txt.length >= 2 && txt.length <= 240 && !/preparing subtitles|parsing\.\.\./i.test(txt)) {
+                                    if (!found.includes(txt)) found.push(txt);
+                                }
+                            }
+                            doc.querySelectorAll('iframe').forEach(f => {
+                                try { harvest(f.contentDocument); } catch (e) {}
+                            });
+                        }
+                        harvest(document);
+                        return JSON.stringify(found);
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(js) { raw ->
+                    val merged = mutableListOf<SubtitleCue>()
+                    merged.addAll(observedDomCaptions)
+                    try {
+                        val cleaned = raw?.trim('"')?.replace("\\\"", "\"")?.replace("\\\\", "\\")
+                        if (!cleaned.isNullOrBlank()) {
+                            val arr = JSONArray(cleaned)
+                            var cursorMs = (merged.lastOrNull()?.endMs ?: iframeVideoTimeMs.coerceAtLeast(0L))
+                            for (i in 0 until arr.length()) {
+                                val line = arr.optString(i).trim()
+                                if (line.isNotEmpty() && merged.none { it.text.equals(line, ignoreCase = true) }) {
+                                    merged.add(SubtitleCue(cursorMs, cursorMs + 2800L, line, line))
+                                    cursorMs += 2800L
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    if (cont.isActive) cont.resume(merged)
                 }
             }
         }
