@@ -1,103 +1,358 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout android:background="#000000" android:layout_height="match_parent" android:layout_width="match_parent" xmlns:android="[http://schemas.android.com/apk/res/android](http://schemas.android.com/apk/res/android)">
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000">
 
-    <WebView android:id="@+id/webView" android:layout_height="match_parent" android:layout_width="match_parent"/>
+    <WebView
+        android:id="@+id/webView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
 
-    <FrameLayout android:background="#000000" android:id="@+id/fullscreenContainer" android:layout_height="match_parent" android:layout_width="match_parent" android:visibility="gone"/>
+    <FrameLayout
+        android:id="@+id/fullscreenContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#000000"
+        android:visibility="gone" />
 
-    <TextView android:gravity="center" android:id="@+id/tvNativeSubtitle" android:layout_gravity="bottom|center_horizontal" android:layout_height="wrap_content" android:layout_width="match_parent" android:paddingBottom="4dp" android:paddingEnd="16dp" android:paddingStart="16dp" android:paddingTop="4dp" android:textColor="#FFFFFF" android:textSize="20sp" android:textStyle="bold" android:visibility="gone"/>
+    <TextView
+        android:id="@+id/tvNativeSubtitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:gravity="center"
+        android:paddingStart="16dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="4dp"
+        android:textColor="#FFFFFF"
+        android:textSize="20sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
 
-    <LinearLayout android:id="@+id/controlOverlay" android:layout_gravity="top" android:layout_height="wrap_content" android:layout_width="match_parent" android:orientation="vertical" android:padding="8dp">
+    <LinearLayout
+        android:id="@+id/controlOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:orientation="vertical"
+        android:padding="8dp">
 
-        <TextView android:background="#CC18181C" android:id="@+id/tvStatusBanner" android:layout_height="wrap_content" android:layout_width="match_parent" android:padding="6dp" android:textColor="#FFD166" android:textSize="12sp" android:visibility="gone"/>
+        <TextView
+            android:id="@+id/tvStatusBanner"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#CC18181C"
+            android:padding="6dp"
+            android:textColor="#FFD166"
+            android:textSize="12sp"
+            android:visibility="gone" />
 
-        <LinearLayout android:background="#CC18181C" android:gravity="center_vertical" android:id="@+id/layoutTranslateProgress" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_width="match_parent" android:orientation="horizontal" android:padding="6dp" android:visibility="gone">
+        <LinearLayout
+            android:id="@+id/layoutTranslateProgress"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:background="#CC18181C"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:padding="6dp"
+            android:visibility="gone">
 
-            <ProgressBar android:id="@+id/pbTranslateProgress" android:layout_height="wrap_content" android:layout_weight="1" android:layout_width="0dp" android:max="100" style="?android:attr/progressBarStyleHorizontal"/>
+            <ProgressBar
+                android:id="@+id/pbTranslateProgress"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100" />
 
-            <TextView android:id="@+id/tvTranslatePercent" android:layout_height="wrap_content" android:layout_marginStart="8dp" android:layout_width="wrap_content" android:text="0%" android:textColor="#FFFFFF" android:textSize="12sp"/>
+            <TextView
+                android:id="@+id/tvTranslatePercent"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="0%"
+                android:textColor="#FFFFFF"
+                android:textSize="12sp" />
         </LinearLayout>
 
-        <LinearLayout android:layout_height="wrap_content" android:layout_marginTop="4dp" android:layout_width="wrap_content" android:orientation="horizontal">
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:orientation="horizontal">
 
-            <Button android:id="@+id/btnToggleMenu" android:layout_height="38dp" android:layout_width="wrap_content" android:text="자막/설정" android:textSize="12sp"/>
+            <Button
+                android:id="@+id/btnToggleMenu"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:text="자막/설정"
+                android:textSize="12sp" />
 
-            <Button android:id="@+id/btnRecentSubs" android:layout_height="38dp" android:layout_marginStart="6dp" android:layout_width="wrap_content" android:text="최근" android:textSize="12sp"/>
+            <Button
+                android:id="@+id/btnRecentSubs"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:text="최근"
+                android:textSize="12sp" />
 
-            <Button android:id="@+id/btnRetryTranslate" android:layout_height="38dp" android:layout_marginStart="6dp" android:layout_width="wrap_content" android:text="재번역" android:textSize="12sp"/>
+            <Button
+                android:id="@+id/btnRetryTranslate"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:text="재번역"
+                android:textSize="12sp" />
         </LinearLayout>
 
-        <LinearLayout android:background="#E6141418" android:id="@+id/menuContainer" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:layout_width="match_parent" android:orientation="vertical" android:padding="10dp" android:visibility="gone">
+        <LinearLayout
+            android:id="@+id/menuContainer"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:background="#E6141418"
+            android:orientation="vertical"
+            android:padding="10dp"
+            android:visibility="gone">
 
-            <LinearLayout android:gravity="center_vertical" android:layout_height="wrap_content" android:layout_width="match_parent" android:orientation="horizontal">
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-                <TextView android:gravity="center" android:id="@+id/btnTabSub" android:layout_height="36dp" android:layout_weight="1" android:layout_width="0dp" android:text="자막" android:textStyle="bold"/>
+                <TextView
+                    android:id="@+id/btnTabSub"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:text="자막"
+                    android:textStyle="bold" />
 
-                <TextView android:gravity="center" android:id="@+id/btnTabSync" android:layout_height="36dp" android:layout_weight="1" android:layout_width="0dp" android:text="싱크/스타일" android:textStyle="bold"/>
+                <TextView
+                    android:id="@+id/btnTabSync"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:text="싱크/스타일"
+                    android:textStyle="bold" />
 
-                <TextView android:gravity="center" android:id="@+id/btnTabApi" android:layout_height="36dp" android:layout_weight="1" android:layout_width="0dp" android:text="API/기타" android:textStyle="bold"/>
+                <TextView
+                    android:id="@+id/btnTabApi"
+                    android:layout_width="0dp"
+                    android:layout_height="36dp"
+                    android:layout_weight="1"
+                    android:gravity="center"
+                    android:text="API/기타"
+                    android:textStyle="bold" />
 
-                <Button android:id="@+id/btnClosePanel" android:layout_height="36dp" android:layout_width="wrap_content" android:text="닫기" android:textSize="12sp"/>
+                <Button
+                    android:id="@+id/btnClosePanel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="닫기"
+                    android:textSize="12sp" />
             </LinearLayout>
 
-            <!-- 탭 0: 자막 -->
-            <LinearLayout android:id="@+id/pageSubtitles" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent" android:orientation="vertical">
+            <LinearLayout
+                android:id="@+id/pageSubtitles"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical">
 
-                <TextView android:id="@+id/tvLoadedSubInfo" android:layout_height="wrap_content" android:layout_width="match_parent" android:text="적용된 자막 없음" android:textColor="#FFFFFF" android:textSize="13sp"/>
+                <TextView
+                    android:id="@+id/tvLoadedSubInfo"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="적용된 자막 없음"
+                    android:textColor="#FFFFFF"
+                    android:textSize="13sp" />
 
-                <TextView android:id="@+id/tvDetectedSubCount" android:layout_height="wrap_content" android:layout_marginTop="2dp" android:layout_width="match_parent" android:text="감지된 웹 자막: 0개" android:textColor="#A0A0AA" android:textSize="12sp"/>
+                <TextView
+                    android:id="@+id/tvDetectedSubCount"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="감지된 웹 자막: 0개"
+                    android:textColor="#A0A0AA"
+                    android:textSize="12sp" />
 
-                <HorizontalScrollView android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent">
+                <HorizontalScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp">
 
-                    <LinearLayout android:layout_height="wrap_content" android:layout_width="wrap_content" android:orientation="horizontal">
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal">
 
-                        <Button android:id="@+id/btnLoadAss" android:layout_height="38dp" android:layout_width="wrap_content" android:text="파일/ZIP 불러오기" android:textSize="12sp"/>
+                        <Button
+                            android:id="@+id/btnLoadAss"
+                            android:layout_width="wrap_content"
+                            android:layout_height="38dp"
+                            android:text="파일/ZIP 불러오기"
+                            android:textSize="12sp" />
 
-                        <Button android:id="@+id/btnAnissiaSub" android:layout_height="38dp" android:layout_marginStart="6dp" android:layout_width="wrap_content" android:text="애니시아 검색" android:textSize="12sp"/>
+                        <Button
+                            android:id="@+id/btnAnissiaSub"
+                            android:layout_width="wrap_content"
+                            android:layout_height="38dp"
+                            android:layout_marginStart="6dp"
+                            android:text="애니시아 검색"
+                            android:textSize="12sp" />
 
-                        <Button android:id="@+id/btnAiTranslate" android:layout_height="38dp" android:layout_marginStart="6dp" android:layout_width="wrap_content" android:text="AI 한글번역" android:textSize="12sp"/>
+                        <Button
+                            android:id="@+id/btnAiTranslate"
+                            android:layout_width="wrap_content"
+                            android:layout_height="38dp"
+                            android:layout_marginStart="6dp"
+                            android:text="AI 한글번역"
+                            android:textSize="12sp" />
 
-                        <Button android:id="@+id/btnClearSub" android:layout_height="38dp" android:layout_marginStart="6dp" android:layout_width="wrap_content" android:text="자막 끄기" android:textSize="12sp"/>
+                        <Button
+                            android:id="@+id/btnClearSub"
+                            android:layout_width="wrap_content"
+                            android:layout_height="38dp"
+                            android:layout_marginStart="6dp"
+                            android:text="자막 끄기"
+                            android:textSize="12sp" />
                     </LinearLayout>
                 </HorizontalScrollView>
             </LinearLayout>
 
-            <!-- 탭 1: 싱크/스타일 -->
-            <LinearLayout android:id="@+id/pageSyncAndStyle" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent" android:orientation="vertical" android:visibility="gone">
+            <LinearLayout
+                android:id="@+id/pageSyncAndStyle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical"
+                android:visibility="gone">
 
-                <LinearLayout android:gravity="center_vertical" android:layout_height="wrap_content" android:layout_width="match_parent" android:orientation="horizontal">
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
-                    <Button android:id="@+id/btnSyncMinus1" android:layout_height="36dp" android:layout_width="wrap_content" android:text="-1.0s" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnSyncMinus1"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:text="-1.0s"
+                        android:textSize="12sp" />
 
-                    <Button android:id="@+id/btnSyncMinus01" android:layout_height="36dp" android:layout_marginStart="4dp" android:layout_width="wrap_content" android:text="-0.1s" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnSyncMinus01"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:text="-0.1s"
+                        android:textSize="12sp" />
 
-                    <TextView android:gravity="center" android:id="@+id/tvSyncOffset" android:layout_height="36dp" android:layout_weight="1" android:layout_width="0dp" android:text="+0.0s" android:textColor="#FFD166" android:textStyle="bold"/>
+                    <TextView
+                        android:id="@+id/tvSyncOffset"
+                        android:layout_width="0dp"
+                        android:layout_height="36dp"
+                        android:layout_weight="1"
+                        android:gravity="center"
+                        android:text="+0.0s"
+                        android:textColor="#FFD166"
+                        android:textStyle="bold" />
 
-                    <Button android:id="@+id/btnSyncPlus01" android:layout_height="36dp" android:layout_width="wrap_content" android:text="+0.1s" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnSyncPlus01"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:text="+0.1s"
+                        android:textSize="12sp" />
 
-                    <Button android:id="@+id/btnSyncPlus1" android:layout_height="36dp" android:layout_marginStart="4dp" android:layout_width="wrap_content" android:text="+1.0s" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnSyncPlus1"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:text="+1.0s"
+                        android:textSize="12sp" />
                 </LinearLayout>
 
-                <LinearLayout android:gravity="center_vertical" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent" android:orientation="horizontal">
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
 
-                    <TextView android:id="@+id/tvSubStyleInfo" android:layout_height="wrap_content" android:layout_weight="1" android:layout_width="0dp" android:text="크기 20sp · 위치 0dp" android:textColor="#FFFFFF" android:textSize="12sp"/>
+                    <TextView
+                        android:id="@+id/tvSubStyleInfo"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="크기 20sp · 위치 0dp"
+                        android:textColor="#FFFFFF"
+                        android:textSize="12sp" />
 
-                    <Button android:id="@+id/btnFontMinus" android:layout_height="36dp" android:layout_width="wrap_content" android:text="A-" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnFontMinus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:text="A-"
+                        android:textSize="12sp" />
 
-                    <Button android:id="@+id/btnFontPlus" android:layout_height="36dp" android:layout_marginStart="4dp" android:layout_width="wrap_content" android:text="A+" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnFontPlus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:text="A+"
+                        android:textSize="12sp" />
 
-                    <Button android:id="@+id/btnPosUp" android:layout_height="36dp" android:layout_marginStart="4dp" android:layout_width="wrap_content" android:text="위로" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnPosUp"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:text="위로"
+                        android:textSize="12sp" />
 
-                    <Button android:id="@+id/btnPosDown" android:layout_height="36dp" android:layout_marginStart="4dp" android:layout_width="wrap_content" android:text="아래로" android:textSize="12sp"/>
+                    <Button
+                        android:id="@+id/btnPosDown"
+                        android:layout_width="wrap_content"
+                        android:layout_height="36dp"
+                        android:layout_marginStart="4dp"
+                        android:text="아래로"
+                        android:textSize="12sp" />
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- 탭 2: API/기타 -->
-            <LinearLayout android:id="@+id/pageApiSettings" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:layout_width="match_parent" android:orientation="horizontal" android:visibility="gone">
+            <LinearLayout
+                android:id="@+id/pageApiSettings"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="horizontal"
+                android:visibility="gone">
 
-                <Button android:id="@+id/btnApiKey" android:layout_height="38dp" android:layout_width="wrap_content" android:text="Gemini API 키" android:textSize="12sp"/>
+                <Button
+                    android:id="@+id/btnApiKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="38dp"
+                    android:text="Gemini API 키"
+                    android:textSize="12sp" />
 
-                <Button android:id="@+id/btnReloadPage" android:layout_height="38dp" android:layout_marginStart="8dp" android:layout_width="wrap_content" android:text="페이지 새로고침" android:textSize="12sp"/>
+                <Button
+                    android:id="@+id/btnReloadPage"
+                    android:layout_width="wrap_content"
+                    android:layout_height="38dp"
+                    android:layout_marginStart="8dp"
+                    android:text="페이지 새로고침"
+                    android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
