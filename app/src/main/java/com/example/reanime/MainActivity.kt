@@ -296,10 +296,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val geminiModelCandidates = listOf(
-        "gemini-2.5-flash-lite",
-        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
         "gemini-2.5-flash",
-        "gemini-3.0-flash"
+        "gemini-2.5-flash-lite"
     )
 
     private val adKeywords = listOf(
@@ -568,9 +568,6 @@ class MainActivity : AppCompatActivity() {
     private fun normalizeHonorificsInKorean(text: String): String {
         if (text.isBlank()) return text
         var out = text
-        out = out.replace(Regex("""\b([A-Za-z]+)-(yan)\b""", RegexOption.IGNORE_CASE)) { m ->
-            "${m.groupValues[1]}양"
-        }
         out = out.replace(Regex("""\b([A-Za-z]+)-(san)\b""", RegexOption.IGNORE_CASE)) { m ->
             "${m.groupValues[1]}상"
         }
@@ -589,7 +586,7 @@ class MainActivity : AppCompatActivity() {
         out = out.replace(Regex("""\b([A-Za-z]+)-(senpai)\b""", RegexOption.IGNORE_CASE)) { m ->
             "${m.groupValues[1]} 선배"
         }
-        out = out.replace(Regex("""([가-힣]+)-(양|상|군|짱|님)\b""")) { m ->
+        out = out.replace(Regex("""([가-힣]+)-(상|군|짱|님)\b""")) { m ->
             "${m.groupValues[1]}${m.groupValues[2]}"
         }
         return out
@@ -695,16 +692,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun isUnrelatedOrPromoLine(text: String, currentAnimeTitle: String): Boolean {
-        val lower = text.lowercase()
         val titleLower = currentAnimeTitle.lowercase()
-        val blockedKeywords = listOf(
-            "전생했더니 슬라임", "슬라임이었던", "슬라임", "slime",
-            "아르간테스", "호텔 인휴먼즈", "hotel inhumans",
-            "제35화", "암살자"
-        )
-        return blockedKeywords.any { kw ->
-            lower.contains(kw) && !titleLower.contains(kw)
-        }
+        if (titleLower.isBlank()) return false
+        val promoMarkers = listOf("다음화 예고", "광고", "후원", "사이트 주소", "구독과 좋아요")
+        return promoMarkers.any { text.contains(it) }
     }
 
     private fun isValidSubtitleList(loadedCues: List<SubtitleCue>): Boolean {
@@ -955,7 +946,7 @@ class MainActivity : AppCompatActivity() {
                     evaluateJavascript("window.__reanimeScanDoc && window.__reanimeScanDoc();", null)
                     if (cues.isNotEmpty()) {
                         val nowElapsed = SystemClock.elapsedRealtime()
-                        val hasFresh = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2500L
+                        val hasFresh = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 4500L
                         if (!hasFresh && fallbackWallStartMs >= 0L) {
                             val currentSim = fallbackCueStartMs + (nowElapsed - fallbackWallStartMs).coerceAtLeast(0L)
                             resetFallbackClock(currentSim)
@@ -993,9 +984,9 @@ class MainActivity : AppCompatActivity() {
         val subParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         ).apply {
-            topMargin = dp(180)
+            bottomMargin = dp(80)
             leftMargin = dp(10)
             rightMargin = dp(10)
         }
@@ -1462,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
         val nowElapsed = SystemClock.elapsedRealtime()
         val hasRect = !landscapeOrFullscreen &&
             videoRectBottomPx > videoRectTopPx + dp(60) &&
-            (nowElapsed - lastVideoRectUpdateMs) <= 2000L
+            (nowElapsed - lastVideoRectUpdateMs) <= 3500L
 
         val bottomOffset = currentVerticalMarginPx(landscapeOrFullscreen)
             .coerceIn(dp(6), dp(260))
@@ -1470,7 +1461,7 @@ class MainActivity : AppCompatActivity() {
         if (landscapeOrFullscreen || customView != null) {
             params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             params.topMargin = 0
-            params.bottomMargin = bottomOffset.coerceAtMost((rootH * 0.4f).roundToInt())
+            params.bottomMargin = bottomOffset.coerceAtMost((rootH * 0.45f).roundToInt())
             params.leftMargin = dp(12)
             params.rightMargin = dp(12)
             videoRectVisible = true
@@ -1478,12 +1469,13 @@ class MainActivity : AppCompatActivity() {
             val clampedTop = videoRectTopPx.coerceIn(0f, rootH.toFloat())
             val clampedBottom = videoRectBottomPx.coerceIn(0f, rootH.toFloat())
             val visibleVideoHeight = clampedBottom - clampedTop
-            val isMostlyOnScreen = visibleVideoHeight >= dp(90) && clampedBottom > dp(40) && clampedTop < rootH - dp(30)
+            // 세로 화면에서 플레이어 영역이 일부만 보여도 자막이 사라지지 않도록 여유 확보
+            val isMostlyOnScreen = visibleVideoHeight >= dp(60) && clampedBottom > dp(30) && clampedTop < rootH - dp(20)
             videoRectVisible = isMostlyOnScreen
 
             val targetBottomMargin = ((rootH - clampedBottom) + bottomOffset)
                 .roundToInt()
-                .coerceIn(dp(8), (rootH - dp(40)).coerceAtLeast(dp(24)))
+                .coerceIn(dp(12), (rootH - dp(50)).coerceAtLeast(dp(24)))
 
             params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             params.topMargin = 0
@@ -1493,10 +1485,10 @@ class MainActivity : AppCompatActivity() {
             params.leftMargin = leftPad.coerceAtMost(rootW / 3)
             params.rightMargin = rightPad.coerceAtMost(rootW / 3)
         } else {
-            val defaultVideoBottom = (rootW * 9f / 16f).coerceIn(dp(160).toFloat(), (rootH * 0.45f))
+            val defaultVideoBottom = (rootW * 9f / 16f).coerceIn(dp(170).toFloat(), (rootH * 0.42f))
             val fallbackBottomMargin = ((rootH - defaultVideoBottom) + bottomOffset)
                 .roundToInt()
-                .coerceIn(dp(20), (rootH - dp(40)).coerceAtLeast(dp(40)))
+                .coerceIn(dp(24), (rootH - dp(50)).coerceAtLeast(dp(48)))
             videoRectVisible = true
             params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             params.topMargin = 0
@@ -2785,7 +2777,7 @@ class MainActivity : AppCompatActivity() {
                         delay(150L)
                     }
 
-                    val domTrackRaw = withTimeoutOrNull(650L) {
+                    val domTrackRaw = withTimeoutOrNull(750L) {
                         extractCuesFromVideoTextTracks()
                     }.orEmpty()
 
@@ -2811,13 +2803,13 @@ class MainActivity : AppCompatActivity() {
                         val rawSubText = if (!track.inlineContent.isNullOrBlank()) {
                             track.inlineContent
                         } else {
-                            val webText = withTimeoutOrNull(1000L) {
+                            val webText = withTimeoutOrNull(1100L) {
                                 fetchTrackViaWebView(track.url)
                             }.orEmpty()
                             if (webText.isNotBlank()) {
                                 webText
                             } else if (track.url.startsWith("http")) {
-                                withTimeoutOrNull(2000L) {
+                                withTimeoutOrNull(2200L) {
                                     withContext(Dispatchers.IO) {
                                         fetchTrackViaHttp(track.url, track.referer)
                                     }
@@ -2848,7 +2840,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (extractedCues.isEmpty()) {
-                    val domFallbackCues = withTimeoutOrNull(650L) {
+                    val domFallbackCues = withTimeoutOrNull(750L) {
                         extractCuesFromDomCaptions()
                     }.orEmpty()
                     if (isValidSubtitleList(domFallbackCues)) {
@@ -2891,7 +2883,7 @@ class MainActivity : AppCompatActivity() {
                     (async function() {
                         const u = $safeUrl;
                         const controller = new AbortController();
-                        const timer = setTimeout(() => controller.abort(), 800);
+                        const timer = setTimeout(() => controller.abort(), 900);
                         async function tryFetch(url) {
                             try {
                                 const r = await fetch(url, { credentials: 'include', signal: controller.signal });
@@ -2929,8 +2921,8 @@ class MainActivity : AppCompatActivity() {
             if (refererHeader.startsWith("http")) {
                 conn.setRequestProperty("Referer", refererHeader)
             }
-            conn.connectTimeout = 1600
-            conn.readTimeout = 2000
+            conn.connectTimeout = 1800
+            conn.readTimeout = 2200
             val text = if (conn.responseCode == 200) {
                 conn.inputStream.bufferedReader().readText()
             } else {
@@ -3058,13 +3050,50 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    private fun parseIndexedTranslations(rawResponse: String, expectedCount: Int): Map<Int, String> {
+        val map = mutableMapOf<Int, String>()
+        val cleanedJson = rawResponse
+            .replace(Regex("""^```(?:json)?\s*""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\s*```$"""), "")
+            .trim()
+
+        val startArr = cleanedJson.indexOf('[')
+        val endArr = cleanedJson.lastIndexOf(']')
+        if (startArr >= 0 && endArr > startArr) {
+            try {
+                val arr = JSONArray(cleanedJson.substring(startArr, endArr + 1))
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val idx = item.optInt("id", -1)
+                    val text = item.optString("ko", "").trim()
+                    if (idx in 0 until expectedCount && text.isNotEmpty()) {
+                        map[idx] = text
+                    }
+                }
+                if (map.isNotEmpty()) return map
+            } catch (_: Exception) {
+            }
+        }
+
+        val lineRegex = Regex("""^\s*\[(\d+)\]\s*(.+)$""")
+        for (line in cleanedJson.lines()) {
+            val m = lineRegex.find(line.trim()) ?: continue
+            val idx = m.groupValues[1].toIntOrNull() ?: continue
+            val text = m.groupValues[2].trim()
+            if (idx in 0 until expectedCount && text.isNotEmpty()) {
+                map[idx] = text
+            }
+        }
+        return map
+    }
+
     private suspend fun translateCuesWithGeminiFast(
         apiKey: String,
         sourceCues: List<SubtitleCue>,
         sourceLangLabel: String
     ) {
         val total = sourceCues.size
-        val chunkSize = 75
+        val chunkSize = 40
         val chunks = mutableListOf<Pair<Int, List<SubtitleCue>>>()
         var startIdx = 0
         while (startIdx < total) {
@@ -3074,84 +3103,93 @@ class MainActivity : AppCompatActivity() {
         }
 
         val translatedByIndex = Array<SubtitleCue?>(total) { null }
-        val semaphore = Semaphore(3)
-        var completedCount = 0
+        val semaphore = Semaphore(4)
+        var completedChunks = 0
         var quotaExhaustedInSession = false
 
         val jobs = chunks.map { (baseIdx, chunk) ->
             ioScope.async {
                 semaphore.withPermit {
-                    val linesPayload = chunk.mapIndexed { idx, cue ->
-                        "${idx + 1}|${stripArabicScript(cue.text).replace("\n", " ")}"
-                    }.joinToString("\n")
+                    val payloadArray = JSONArray()
+                    chunk.forEachIndexed { localIdx, cue ->
+                        payloadArray.put(
+                            JSONObject().apply {
+                                put("id", localIdx)
+                                put("src", stripArabicScript(cue.text).replace("\n", " "))
+                            }
+                        )
+                    }
 
-                    var translatedText: String? = null
+                    val prompt = """
+                        당신은 애니메이션 자막 전문 한국어 번역가입니다($sourceLangLabel -> 한국어).
+                        입력 JSON 배열의 각 항목("id", "src")을 자연스러운 한국어 대화체로 번역해 JSON 배열로만 출력하세요.
+                        출력 형식: [{"id":0,"ko":"..."},{"id":1,"ko":"..."}]
+
+                        [번역 원칙]
+                        1. 딱딱한 직역 대신 실제 애니메이션 대사처럼 자연스러운 구어체(반말/일상 말투)로 다듬으세요.
+                        2. 일본어 인명은 '성 이름' 순서를 유지하고, 인명 뒤 호칭(-san/-kun/-chan/-sama)은 '이름+상/군/짱/님'으로 자연스럽게 연결하세요.
+                        3. 마크다운 코드블록, 설명, 아랍어, 한자·영어 원문 섞기를 금지하고 모든 "id"(${0}..${chunk.size - 1})를 빠짐없이 포함하세요.
+
+                        입력:
+                        $payloadArray
+                    """.trimIndent()
+
+                    var parsedMap: Map<Int, String> = emptyMap()
                     if (!quotaExhaustedInSession) {
-                        val prompt = """
-                            애니메이션 자막($sourceLangLabel)을 한국어로만 번역하세요.
-                            - 아랍어, 한자, 영어 원문, 설명을 절대 섞지 말고 100% 한국어 대사만 출력하세요.
-                            - 친구/또래/일상 대화는 자연스러운 반말 구어체로 번역하세요.
-                            - 일본어 인명은 '성 이름' 순서, 인명 뒤 호칭(-yan/-san/-kun/-chan)은 '이름+양/상/군/짱'으로 이어 주세요.
-                            - 번호(1|...)와 줄 수(${chunk.size}줄)를 정확히 맞추세요.
-                            $linesPayload
-                        """.trimIndent()
-
                         val callRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
-                        translatedText = callRes.text
                         if (callRes.isQuotaExceeded) {
                             quotaExhaustedInSession = true
                         }
-                    }
-
-                    if (translatedText != null) {
-                        val outLines = translatedText.lines()
-                            .map { it.trim() }
-                            .filter { it.isNotBlank() && !containsArabicScript(it) || stripArabicScript(it).any { c -> c.code in 0xAC00..0xD7A3 } }
-                        chunk.forEachIndexed { idx, original ->
-                            val rawLine = outLines.getOrNull(idx)
-                                ?.replace(Regex("""^\s*\d+\s*[|:]\s*"""), "")
-                                ?.trim()
-                                .orEmpty()
-                            val candidate = sanitizeSubtitleText(rawLine)
-                            val finalText = if (candidate.isNotEmpty() && !isUnrelatedOrPromoLine(candidate, currentTitle)) {
-                                candidate
-                            } else {
-                                ""
+                        if (!callRes.text.isNullOrBlank()) {
+                            parsedMap = parseIndexedTranslations(callRes.text, chunk.size)
+                            if (parsedMap.size < (chunk.size * 0.7).toInt() && !quotaExhaustedInSession) {
+                                val retryRes = callGeminiWithFallback(apiKey, geminiModelCandidates, prompt)
+                                if (retryRes.isQuotaExceeded) quotaExhaustedInSession = true
+                                if (!retryRes.text.isNullOrBlank()) {
+                                    val retryMap = parseIndexedTranslations(retryRes.text, chunk.size)
+                                    if (retryMap.size > parsedMap.size) parsedMap = retryMap
+                                }
                             }
-                            translatedByIndex[baseIdx + idx] = original.copy(
-                                text = finalText,
-                                originalText = original.text
-                            )
-                        }
-                    } else {
-                        for ((idx, orig) in chunk.withIndex()) {
-                            val cleanSrc = stripArabicScript(orig.text)
-                            if (cleanSrc.isBlank() || isUnrelatedOrPromoLine(cleanSrc, currentTitle)) {
-                                translatedByIndex[baseIdx + idx] = orig.copy(text = "", originalText = orig.text)
-                                continue
-                            }
-                            val freeKo = freeTranslateText(cleanSrc, fromLang = "en", toLang = "ko")
-                                ?.replace(Regex("""(?i)\bmy\s*memory\b.*$"""), "")
-                                ?.trim()
-                            val cleanFree = sanitizeSubtitleText(freeKo.orEmpty())
-                            translatedByIndex[baseIdx + idx] = orig.copy(
-                                text = if (isUnrelatedOrPromoLine(cleanFree, currentTitle)) "" else cleanFree,
-                                originalText = orig.text
-                            )
                         }
                     }
 
-                    synchronized(translatedByIndex) {
-                        completedCount += chunk.size
+                    chunk.forEachIndexed { localIdx, orig ->
+                        val rawKo = parsedMap[localIdx]
+                        val cleanKo = if (!rawKo.isNullOrBlank()) {
+                            sanitizeSubtitleText(rawKo)
+                        } else {
+                            ""
+                        }
+
+                        val finalText = when {
+                            cleanKo.isNotEmpty() && !isUnrelatedOrPromoLine(cleanKo, currentTitle) -> cleanKo
+                            quotaExhaustedInSession -> {
+                                val cleanSrc = stripArabicScript(orig.text)
+                                val freeKo = freeTranslateText(cleanSrc, fromLang = "en", toLang = "ko")
+                                    ?.replace(Regex("""(?i)\bmy\s*memory\b.*$"""), "")
+                                    ?.trim()
+                                sanitizeSubtitleText(freeKo.orEmpty())
+                            }
+                            else -> sanitizeSubtitleText(stripArabicScript(orig.text))
+                        }
+
+                        translatedByIndex[baseIdx + localIdx] = orig.copy(
+                            text = finalText,
+                            originalText = orig.text
+                        )
                     }
-                    val currentDone = synchronized(translatedByIndex) { completedCount }
-                    val pct = (20 + ((currentDone.toFloat() / total) * 80f)).toInt().coerceIn(20, 100)
-                    val partialList = translatedByIndex.filterNotNull()
+
+                    val doneChunks = synchronized(translatedByIndex) {
+                        completedChunks++
+                        completedChunks
+                    }
+                    val pct = (15 + ((doneChunks.toFloat() / chunks.size) * 85f)).toInt().coerceIn(15, 100)
+                    val partialList = translatedByIndex.filterNotNull().sortedBy { it.startMs }
                     val modeTag = if (quotaExhaustedInSession) "무료폴백" else "AI번역"
 
                     withContext(Dispatchers.Main) {
                         setTranslationProgress(pct)
-                        statusTextView.text = "$modeTag $pct% (${currentDone.coerceAtMost(total)}/$total)"
+                        statusTextView.text = "$modeTag $pct% (청크 $doneChunks/${chunks.size})"
                         if (partialList.isNotEmpty()) {
                             applyTranslatedCuesImmediate(
                                 loadedCues = partialList,
@@ -3167,7 +3205,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         jobs.awaitAll()
-        val finalCues = translatedByIndex.filterNotNull()
+        val finalCues = translatedByIndex.filterNotNull().sortedBy { it.startMs }
 
         withContext(Dispatchers.Main) {
             setTranslationProgress(100)
@@ -3205,8 +3243,8 @@ class MainActivity : AppCompatActivity() {
                     conn.setRequestProperty("x-goog-api-key", apiKey)
                 }
                 conn.doOutput = true
-                conn.connectTimeout = 4500
-                conn.readTimeout = 9500
+                conn.connectTimeout = 5000
+                conn.readTimeout = 14000
 
                 val body = JSONObject().apply {
                     put("contents", JSONArray().apply {
@@ -3290,7 +3328,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 2500L
+        val hasFreshVideoTime = iframeVideoTimeMs >= 0L && (nowElapsed - lastVideoTimeUpdateElapsedMs) <= 4500L
         if (hasFreshVideoTime) {
             renderCueForTime(iframeVideoTimeMs)
             return
